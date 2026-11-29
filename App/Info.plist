@@ -1,0 +1,87 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>zh_CN</string>
+	<key>CFBundleDisplayName</key>
+	<string>ZYNPG_JH</string>
+	<key>CFBundleExecutable</key>
+	<string>$(EXECUTABLE_NAME)</string>
+	<key>CFBundleIdentifier</key>
+	<string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
+	<key>CFBundleName</key>
+	<string>ZYNPG_JH</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>$(MARKETING_VERSION)</string>
+	<key>CFBundleVersion</key>
+	<string>$(CURRENT_PROJECT_VERSION)</string>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleTypeRole</key>
+			<string>Editor</string>
+			<key>CFBundleURLName</key>
+			<string>local.zynpg.jh</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>zynpgjh</string>
+			</array>
+		</dict>
+	</array>
+	<key>ZYNPGBuildTimestamp</key>
+	<string>$(ZYNPG_BUILD_TIMESTAMP)</string>
+	<key>LSRequiresIPhoneOS</key>
+	<true/>
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSAllowsLocalNetworking</key>
+		<true/>
+	</dict>
+	<key>NSBluetoothAlwaysUsageDescription</key>
+	<string>ZYNPG_JH 需要使用蓝牙连接极核 OBD / RS485 透传模块读取车况数据，以及在绑定车机蓝牙后自动唤醒并启动 CarPlay。</string>
+	<key>NSCameraUsageDescription</key>
+	<string>ZYNPG_JH 需要使用相机扫描极核仪表投屏二维码，自动识别并绑定车辆 Wi-Fi。</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>ZYNPG_JH 需要访问本地网络，以建立 CarPlay 会话并向极核仪表推送投屏画面。</string>
+	<key>NSLocationWhenInUseUsageDescription</key>
+	<string>ZYNPG_JH 仅使用定位权限读取当前 Wi-Fi 名称，不会收集位置坐标。</string>
+	<key>TDSWiFiNameDetection</key>
+	<string>$(TDS_WIFI_NAME_DETECTION)</string>
+	<key>UIApplicationSceneManifest</key>
+	<dict>
+		<key>UIApplicationSupportsMultipleScenes</key>
+		<false/>
+		<key>UISceneConfigurations</key>
+		<dict>
+			<key>UIWindowSceneSessionRoleApplication</key>
+			<array>
+				<dict>
+					<key>UISceneConfigurationName</key>
+					<string>Receiver</string>
+					<key>UISceneDelegateClassName</key>
+					<string>$(PRODUCT_MODULE_NAME).SceneDelegate</string>
+				</dict>
+			</array>
+		</dict>
+	</dict>
+	<key>UIApplicationSupportsIndirectInputEvents</key>
+	<true/>
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>audio</string>
+		<string>bluetooth-central</string>
+	</array>
+	<key>UILaunchScreen</key>
+	<dict/>
+	<key>UISupportedInterfaceOrientations</key>
+	<array>
+		<string>UIInterfaceOrientationPortrait</string>
+		<string>UIInterfaceOrientationLandscapeLeft</string>
+		<string>UIInterfaceOrientationLandscapeRight</string>
+		<string>UIInterfaceOrientationPortraitUpsideDown</string>
+	</array>
+</dict>
+</plist>
