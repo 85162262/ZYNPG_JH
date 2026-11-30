@@ -29,6 +29,30 @@
 | WorkBuddy | `WKWebView` 加载 WorkBuddy 网页版，`takeSnapshot` 约 8fps 投到仪表；原生键位翻译成网页事件，登录态持久化；手机端可键盘 / 语音输入（仪表没有麦克风与键盘） |
 | 小游戏与天气 | 仪表上可直接玩的贪吃蛇 / 方块类小游戏，以及 `open-meteo` 的城市天气与空气质量页，同样只用把件四个键 |
 
+## 应用市场界面
+
+仪表上按 `*` 键（默认映射，可在「把件按键」页改成别的键）进入应用市场。整屏 `1024×600` 全部由 App 自绘后按 PXC 协议推给仪表，不是把手机画面镜像过去；下面三张是仪表上实际显示的画面。
+
+<p align="center">
+  <img src="docs/market-home.png" width="640" alt="应用市场首页：红果短剧 / WorkBuddy / 小游戏合集 / 天气空气">
+</p>
+
+**市场首页**：入口纵向排列，上下键线性移动，焦点行左侧有粉色描边与竖条，右侧提示 `SET 打开 ›`。WorkBuddy 行右侧直接显示登录态（`未登录 · 手机登录`），红果的登录态并进了刷剧流程，不单独占一行。底栏是键位提示与当前位次；全表共五项，第五项是把件键位说明，需要再往下移一屏。
+
+<p align="center">
+  <img src="docs/market-hongguo-rank.png" width="640" alt="红果短剧排行榜：左侧导航、四个榜单频道与热度列表">
+</p>
+
+**红果短剧 · 排行榜**：左侧是固定导航（推荐 / 排行榜 / 剧场 / 历史 / 收藏 / 我的预约），顶部四个榜单频道用 `↑↓` 切换，列表行给出名次、封面、集数与类型、简介和实时热度；`SET` 进入筛选，`BACK` 回应用市场。数据来自进程内 Go 核心的本地 HTTP，排版与绘制全在 App 侧，仪表不需要浏览器。
+
+<p align="center">
+  <img src="docs/market-workbuddy.png" width="640" alt="WorkBuddy 网页版在仪表上的全屏画面">
+</p>
+
+**WorkBuddy**：网页版原样铺满整屏，左侧是站点自身的侧栏与最近会话，右侧是输入区与建议问句。画面由 `WKWebView` 快照按约 8fps 推送，`↑↓` 滚动、`SET` 回车 / 发送、`BACK` 回市场；登录、键盘和语音都在手机上完成，麦克风按 `SET` 开始 / 停止说话。
+
+> 三张截图都是 App 渲染输出的原始 `1024×600` 画面，账号 id 已抹去。
+
 ## 工作原理
 
 ```mermaid
@@ -116,7 +140,7 @@ Tests/TDSCarKitCoreTests/     协议单元测试
 Tools/generate_project.py     无依赖生成 .xcodeproj
 Tools/build_hongguo_core.sh   在 macOS 上编译红果 Go 核心（产物不入库）
 App/Resources/                开机动画素材
-docs/                         README 截图
+docs/                         README 截图（主界面 / 市场三屏）
 ```
 
 ## 构建
