@@ -6,7 +6,10 @@ import NetworkExtension
 import UIKit
 
 final class ReceiverViewController: UIViewController, CLLocationManagerDelegate {
-    private static let defaultZeehoAddress = "192.168.0.1"
+    private static let defaultZeehoAddress = LANSimulator.defaultZeehoAddress
+
+    /// 实际推流目标：默认实车 `192.168.0.1`；打开「局域网投屏模拟器」后指向 PC。
+    private var zeehoTargetAddress: String { LANSimulator.targetAddress }
 
     private let receiver = NativeReceiver()
     private let sameDevice = SameDeviceProbe()
@@ -82,6 +85,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     private let scanWiFiButton = UIButton(type: .system)
     private let reconnectWiFiButton = UIButton(type: .system)
     private let keyConfigButton = UIButton(type: .system)
+    private let marketButton = UIButton(type: .system)
     private let quickActions = UIStackView()
     private let versionFooterLabel = UILabel()
     private var statusTileCards: [UIView] = []
@@ -98,6 +102,12 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     private let showAllAutoWakeBleSwitch = UISwitch()
     private let altScreenSwitch = UISwitch()
     private let showAllBleSwitch = UISwitch()
+    // 局域网投屏模拟器（调试用，默认关闭）
+    private let lanSimulatorSwitch = UISwitch()
+    /// 模拟器页里的开关与设置首页的不是同一个实例：同一个控件被两个页面共用时，
+    /// 页面切换会把控件从旧 cell 里摘走，容易在入场动画里卡住。
+    private let simulatorPageSwitch = UISwitch()
+    private let simulatorStatus = StatusLabel()
 
     private weak var settingsNavigation: UINavigationController?
     private let wifiPathMonitor = NWPathMonitor(requiredInterfaceType: .wifi)
@@ -123,6 +133,9 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     private var failedAtStepIndex: Int?
     private var failureBadgeText: String?
     private let logView = UITextView()
+    /// 应用市场按应用分类的调试日志（市场 / 红果 / WorkBuddy / 按键）。
+    private let appLogView = UITextView()
+    private var appLogFilterIndex = 0
 
     private static let logTimeFormatter: DateFormatter = {
         let formatter = DateFormatter()
@@ -208,6 +221,10 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         configureSettingsControls()
         buildMainLayout()
         wireCallbacks()
+        AppDebugLog.shared.onChange = { [weak self] in
+            guard let self, self.appLogView.window != nil else { return }
+            self.refreshAppLogView()
+        }
 
         if #available(iOS 17.0, *) {
             registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (self: Self, _: UITraitCollection) in
@@ -250,6 +267,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         audioRouteManager.stopMonitoring()
         wifiPathMonitor.cancel()
         networkStartupTask?.cancel()
+        AppDebugLog.shared.onChange = nil
     }
 
     private func buildMainLayout() {
@@ -344,9 +362,24 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         keyConfigButton.configuration = keyConfig
         keyConfigButton.addTarget(self, action: #selector(openHandlebarKeyConfig), for: .touchUpInside)
 
+        var marketConfig = UIButton.Configuration.tinted()
+        marketConfig.title = "应用市场"
+        marketConfig.image = UIImage(systemName: "square.grid.2x2.fill", withConfiguration: symConfig)
+        marketConfig.imagePadding = 5
+        marketConfig.cornerStyle = .capsule
+        marketConfig.contentInsets = pillInsets
+        marketConfig.baseBackgroundColor = .systemRed
+        marketConfig.baseForegroundColor = .systemRed
+        marketConfig.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer {
+            var out = $0; out.font = pillFont; return out
+        }
+        marketButton.configuration = marketConfig
+        marketButton.addTarget(self, action: #selector(openAppMarket), for: .touchUpInside)
+
         quickActions.addArrangedSubview(scanWiFiButton)
         quickActions.addArrangedSubview(reconnectWiFiButton)
         quickActions.addArrangedSubview(keyConfigButton)
+        quickActions.addArrangedSubview(marketButton)
         quickActions.axis = .horizontal
         quickActions.distribution = .fillEqually
         quickActions.spacing = 10
@@ -616,6 +649,11 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             self?.presentSystemAudioPickerIfForeground() ?? false
         }
         receiver.onLog = { [weak self] in self?.log($0) }
+        // 应用市场的日志（含红果核心启动/缺库原因）也进同一份日志，方便上机排查。
+        AppScreenHost.shared.onLog = { [weak self] in self?.log($0) }
+        AppScreenHost.shared.onActiveChange = { [weak self] active in
+            self?.log(active ? "应用市场：已接管仪表画面" : "应用市场：已退出，回到仪表")
+        }
         receiver.onUltraProbeUpdate = { [weak self] report in
             guard let self else { return }
             self.ultraProbeReport = report
@@ -674,7 +712,10 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
                 self?.handleExternalStop(reason: reason)
             }
         )
-        receiver.onControlConnected = { [weak self] in self?.sameDevice.didConnectControl() }
+        receiver.onControlConnected = { [weak self] in
+            guard let self, !LANSimulator.isActive else { return }
+            self.sameDevice.didConnectControl()
+        }
         receiver.onVideoStarted = { [weak self] in
             guard let self, self.running, !self.receivedVideo else { return }
             self.receivedVideo = true
@@ -709,7 +750,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             }
         }
         receiver.onFailure = { [weak self] in
-            guard let self else { return }
+            guard let self, !LANSimulator.isActive else { return }
             let failedIdx = self.probeStep.rawValue >= SameDeviceProbe.Step.identified.rawValue ? 2 : 1
             self.stop(preserveFailure: true)
             self.failedAtStepIndex = failedIdx
@@ -731,7 +772,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         }
         sameDevice.onLog = { [weak self] in self?.log($0) }
         sameDevice.onFinished = { [weak self] message in
-            guard let self else { return }
+            guard let self, !LANSimulator.isActive else { return }
             let failedIdx = self.probeStep.rawValue >= SameDeviceProbe.Step.identified.rawValue ? 2 : 1
             self.stop(preserveFailure: true)
             self.failedAtStepIndex = failedIdx
@@ -767,7 +808,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
                 config.cornerStyle = .capsule
                 config.baseBackgroundColor = .systemBlue
                 self.startButton.configuration = config
-                self.startButton.isEnabled = self.identity != nil
+                self.startButton.isEnabled = self.identity != nil || LANSimulator.isActive
                 self.quickActions.isHidden = false
                 self.controlCard.isHidden = true
             } else if self.waitingForNetwork {
@@ -812,12 +853,16 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
                     self.setStatus("极核 Wi-Fi 已断开", badge: badge, tint: .systemOrange, symbol: "wifi.slash", pulsing: true)
                 } else {
                     let phaseTitle: String
-                    switch self.probeStep {
-                    case .idle, .linking: phaseTitle = "建立链路"
-                    case .authenticated: phaseTitle = "认证通过"
-                    case .identified: phaseTitle = "识别完成"
-                    case .requestingCarPlay: phaseTitle = "启动 CarPlay"
-                    case .controlConnected: phaseTitle = "协商画面"
+                    if LANSimulator.isActive {
+                        phaseTitle = "直连 PC · 免绑定免认证"
+                    } else {
+                        switch self.probeStep {
+                        case .idle, .linking: phaseTitle = "建立链路"
+                        case .authenticated: phaseTitle = "认证通过"
+                        case .identified: phaseTitle = "识别完成"
+                        case .requestingCarPlay: phaseTitle = "启动 CarPlay"
+                        case .controlConnected: phaseTitle = "协商画面"
+                        }
                     }
                     self.setStatus("连接中", badge: phaseTitle, tint: .systemOrange, symbol: "dot.radiowaves.left.and.right", pulsing: true)
                 }
@@ -831,7 +876,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
                 self.quickActions.isHidden = true
                 self.controlCard.isHidden = true
             } else {
-                if self.identity == nil {
+                if self.identity == nil && !LANSimulator.isActive {
                     self.setStatus("缺少证书", badge: "请在设置中导入 MFi 证书", tint: .systemRed, symbol: "exclamationmark.triangle.fill", pulsing: false)
                 } else if let autoStopBadge = self.autoStopBadgeText {
                     self.setStatus("已自动停止", badge: autoStopBadge, tint: .systemOrange, symbol: "wifi.slash", pulsing: false)
@@ -845,7 +890,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
                 config.cornerStyle = .capsule
                 config.baseBackgroundColor = .systemBlue
                 self.startButton.configuration = config
-                self.startButton.isEnabled = self.identity != nil
+                self.startButton.isEnabled = self.identity != nil || LANSimulator.isActive
                 self.quickActions.isHidden = false
                 self.controlCard.isHidden = true
             }
@@ -863,15 +908,29 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     }
 
     private func refreshConnectionSteps() {
-        let wifiDone = (localCarPlayAddress != nil) && !(running && wifiDisconnectedSince != nil)
+        let simulator = LANSimulator.isActive
+        if simulator {
+            stepViews[0].setTitle("局域网")
+            stepViews[1].setTitle("免绑定")
+            stepViews[2].setTitle("免认证")
+            stepViews[3].setTitle("投屏 PC")
+        } else {
+            stepViews[0].setTitle("Wi-Fi")
+            stepViews[1].setTitle("MFi 认证")
+            stepViews[2].setTitle("CarPlay")
+            stepViews[3].setTitle("仪表推流")
+        }
+        let wifiDone = (currentStartupAddress != nil) && !(running && wifiDisconnectedSince != nil)
         let step1: ConnectionStepView.State = failedAtStepIndex == 0 ? .failed
             : (wifiDone ? .done : ((waitingForNetwork || (running && wifiDisconnectedSince != nil)) ? .active : .pending))
         let step2: ConnectionStepView.State = failedAtStepIndex == 1 ? .failed
-            : ((receivedVideo || probeStep.rawValue >= SameDeviceProbe.Step.identified.rawValue) ? .done
-                : (running ? .active : .pending))
+            : (simulator ? .done
+                : ((receivedVideo || probeStep.rawValue >= SameDeviceProbe.Step.identified.rawValue) ? .done
+                    : (running ? .active : .pending)))
         let step3: ConnectionStepView.State = failedAtStepIndex == 2 ? .failed
-            : (receivedVideo ? .done
-                : ((running && probeStep.rawValue >= SameDeviceProbe.Step.requestingCarPlay.rawValue) ? .active : .pending))
+            : (simulator ? .done
+                : (receivedVideo ? .done
+                    : ((running && probeStep.rawValue >= SameDeviceProbe.Step.requestingCarPlay.rawValue) ? .active : .pending)))
         let step4: ConnectionStepView.State = failedAtStepIndex == 3 ? .failed
             : (zeehoPhase == .streaming ? .done
                 : ((running && zeehoPhase != .idle) ? .active : .pending))
@@ -933,7 +992,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         reconnectWiFiButton.isEnabled = editable && hasLastBound
         reconnectWiFiButton.isHidden = !hasLastBound
         if !running {
-            updateZeehoStatus("\(selectedZeehoFPS) FPS · \(Self.defaultZeehoAddress) · \(selectedUltraMode.title)")
+            updateZeehoStatus("\(selectedZeehoFPS) FPS · \(zeehoTargetAddress) · \(selectedUltraMode.title)")
             if failedAtStepIndex == nil && !waitingForNetwork {
                 let badge = identity == nil ? "请在设置中导入 MFi 证书" : "\(selectedZeehoFPS) FPS · \(selectedUltraMode.title)"
                 modeBadgeLabel.text = badge
@@ -1048,7 +1107,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         config.zeehoFPS = fps
         config.videoCodec = .h264
         config.widthPhysicalMM = iconWidthMM
-        config.zeehoAddress = Self.defaultZeehoAddress
+        config.zeehoAddress = zeehoTargetAddress
         config.zeehoKeyControlEnabled = true
         config.zeehoKeyMap = keyMapConfig
         config.ultraDisplayMode = selectedUltraMode
@@ -1087,6 +1146,224 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             self.reloadVisibleSettings()
         }
         return controller
+    }
+
+    @objc private func openAppMarket() {
+        view.endEditing(true)
+        let host = AppScreenHost.shared
+        if host.isActive {
+            presentAppMarketAlert(message: "应用市场正在仪表上运行。\n把件只有上下键：↑↓ 选择，SET 确认，BACK 逐级返回，市场首页再按 BACK 回到仪表；再按一次 * 短按也能直接退出。")
+            return
+        }
+        host.activate()
+        let core = HongguoCoreBridge.shared
+        let coreLine: String
+        switch core.state {
+        case .running(let port): coreLine = "红果核心已就绪（端口 \(port)）。"
+        case .starting: coreLine = "红果核心正在启动，仪表上会自动继续。"
+        default: coreLine = "红果核心：\(core.state.detail)。"
+        }
+        presentAppMarketAlert(message: "应用市场已投到仪表。\(coreLine)\n把件 * 键短按可随时开合市场（↑↓ 选择、SET 确认、BACK 返回）。\n红果短剧一个入口装下推荐、排行榜与历史观看（仪表左侧栏切换）；登录已并入刷剧：进推荐或点播放时仪表会自动弹出二维码，用手机红果 App 扫码即可，扫完自动接着播。")
+    }
+
+    private func presentAppMarketAlert(message: String) {
+        let alert = UIAlertController(title: "应用市场", message: message, preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "红果登录", style: .default) { [weak self] _ in
+            self?.presentHongguoLogin()
+        })
+        alert.addAction(UIAlertAction(title: "WorkBuddy", style: .default) { [weak self] _ in
+            self?.presentWorkBuddyPanel()
+        })
+        alert.addAction(UIAlertAction(title: "退出市场", style: .destructive) { _ in
+            AppScreenHost.shared.deactivate()
+        })
+        alert.addAction(UIAlertAction(title: "留在仪表", style: .cancel))
+        present(alert, animated: true)
+    }
+
+    // MARK: - WorkBuddy（网页版封装）
+
+    /// WorkBuddy 现在是 workbuddy.cn/app 的 WebView 封装：网页负责渲染和业务，
+    /// 这台手机负责登录与输入，仪表负责显示抓下来的画面。
+    private func presentWorkBuddyPanel() {
+        view.endEditing(true)
+        let status = WorkBuddyWeb.shared.statusText
+        let sheet = UIAlertController(
+            title: "WorkBuddy 网页版",
+            message: status.isEmpty ? "已加载 workbuddy.cn/app，画面同步投到仪表。" : status,
+            preferredStyle: .actionSheet
+        )
+        sheet.addAction(UIAlertAction(title: "打开网页（登录 / 输入）", style: .default) { [weak self] _ in
+            self?.presentWorkBuddyWeb()
+        })
+        sheet.addAction(UIAlertAction(title: "语音输入", style: .default) { [weak self] _ in
+            self?.presentWorkBuddyWeb(autoListen: true)
+        })
+        sheet.addAction(UIAlertAction(title: "直接发一条文字", style: .default) { [weak self] _ in
+            self?.presentWorkBuddyTextCommand()
+        })
+        sheet.addAction(UIAlertAction(title: "重新加载网页", style: .default) { _ in
+            WorkBuddyWeb.shared.reload()
+            AppScreenHost.shared.openWorkBuddy()
+        })
+        sheet.addAction(UIAlertAction(title: "清除网页登录", style: .destructive) { [weak self] _ in
+            WorkBuddyWeb.shared.reset()
+            self?.presentAppMarketNotice(title: "已清除",
+                                         message: "网页数据（含登录态）已清除，下次打开需要重新登录。")
+        })
+        sheet.addAction(UIAlertAction(title: "取消", style: .cancel))
+        if let popover = sheet.popoverPresentationController {
+            popover.sourceView = view
+            popover.sourceRect = CGRect(x: view.bounds.midX, y: view.bounds.midY, width: 1, height: 1)
+        }
+        present(sheet, animated: true)
+    }
+
+    /// 打开手机端网页窗口，并把仪表切到 WorkBuddy 投屏页。
+    private func presentWorkBuddyWeb(autoListen: Bool = false) {
+        view.endEditing(true)
+        WorkBuddyWeb.shared.start()
+        AppScreenHost.shared.openWorkBuddy()
+        let controller = WorkBuddyWebController()
+        controller.autoListenOnAppear = autoListen
+        controller.modalPresentationStyle = .fullScreen
+        present(controller, animated: true)
+    }
+
+    private func presentWorkBuddyBind() {
+        let host = WorkBuddyHost.shared
+        let alert = UIAlertController(title: "绑定 WorkBuddy 账号",
+                                      message: "账号与令牌只存在本机 Keychain，不经过任何中转服务。",
+                                      preferredStyle: .alert)
+        alert.addTextField { field in
+            field.placeholder = "账号（手机号 / 邮箱）"
+            field.text = host.account?.account
+            field.autocapitalizationType = .none
+        }
+        alert.addTextField { field in
+            field.placeholder = "访问令牌 / API Key"
+            field.isSecureTextEntry = true
+            field.text = host.account?.token
+        }
+        alert.addTextField { field in
+            field.placeholder = "昵称（可选，显示在仪表上）"
+            field.text = host.account?.nickname
+        }
+        alert.addAction(UIAlertAction(title: "取消", style: .cancel))
+        alert.addAction(UIAlertAction(title: "保存", style: .default) { [weak self, weak alert] _ in
+            let fields = alert?.textFields ?? []
+            let name = fields.count > 0 ? (fields[0].text ?? "") : ""
+            let token = fields.count > 1 ? (fields[1].text ?? "") : ""
+            let nickname = fields.count > 2 ? (fields[2].text ?? "") : ""
+            if let error = WorkBuddyHost.shared.bind(account: name, token: token, nickname: nickname) {
+                self?.presentAppMarketNotice(title: "绑定失败", message: error)
+            } else {
+                self?.presentAppMarketNotice(title: "已绑定", message: "仪表 WorkBuddy 页会显示登录账号")
+            }
+        })
+        present(alert, animated: true)
+    }
+
+    private func presentWorkBuddyGateway() {
+        let host = WorkBuddyHost.shared
+        let alert = UIAlertController(title: "AI 网关",
+                                      message: "OpenAI 兼容接口，填 https 地址；留空则只执行本机指令。",
+                                      preferredStyle: .alert)
+        alert.addTextField { field in
+            field.placeholder = "https://api.example.com/v1"
+            field.text = host.account?.gateway
+            field.keyboardType = .URL
+            field.autocapitalizationType = .none
+        }
+        alert.addTextField { field in
+            field.placeholder = "模型名，例如 gpt-4o-mini"
+            field.text = host.account?.model
+            field.autocapitalizationType = .none
+        }
+        alert.addAction(UIAlertAction(title: "取消", style: .cancel))
+        alert.addAction(UIAlertAction(title: "保存", style: .default) { [weak self, weak alert] _ in
+            let fields = alert?.textFields ?? []
+            let url = fields.count > 0 ? (fields[0].text ?? "") : ""
+            let model = fields.count > 1 ? (fields[1].text ?? "") : ""
+            if let error = WorkBuddyHost.shared.updateGateway(url, model: model) {
+                self?.presentAppMarketNotice(title: "保存失败", message: error)
+            } else {
+                self?.presentAppMarketNotice(title: "已保存", message: url.isEmpty ? "已关闭 AI 问答" : "语音长句会转给该网关")
+            }
+        })
+        present(alert, animated: true)
+    }
+
+    private func presentWorkBuddyTextCommand() {
+        let alert = UIAlertController(title: "文字指令",
+                                      message: "和语音走同一套指令表，识别不准时用这个兜底。",
+                                      preferredStyle: .alert)
+        alert.addTextField { field in
+            field.placeholder = "例如：打开红果短剧"
+        }
+        alert.addAction(UIAlertAction(title: "取消", style: .cancel))
+        alert.addAction(UIAlertAction(title: "发送", style: .default) { [weak self, weak alert] _ in
+            let text = (alert?.textFields?.first?.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty else { return }
+            AppScreenHost.shared.openWorkBuddy()
+            WorkBuddyHost.shared.submit(text)
+            self?.presentAppMarketNotice(title: "已发送", message: "结果会显示在仪表 WorkBuddy 页")
+        })
+        present(alert, animated: true)
+    }
+
+    /// 仪表不方便输手机号和验证码，登录动作放在 iPhone 上完成。
+    private func presentHongguoLogin() {
+        let alert = UIAlertController(title: "登录红果", message: "输入手机号，验证码会发到这台手机", preferredStyle: .alert)
+        alert.addTextField { field in
+            field.placeholder = "手机号"
+            field.keyboardType = .numberPad
+            field.textContentType = .telephoneNumber
+        }
+        alert.addAction(UIAlertAction(title: "取消", style: .cancel))
+        alert.addAction(UIAlertAction(title: "发送验证码", style: .default) { [weak self, weak alert] _ in
+            let phone = (alert?.textFields?.first?.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard phone.count >= 6 else {
+                self?.presentAppMarketNotice(title: "手机号无效", message: "请检查后重试")
+                return
+            }
+            AppScreenHost.shared.requestSMSCode(phone: phone) { error in
+                guard let self else { return }
+                if let error {
+                    self.presentAppMarketNotice(title: "验证码发送失败", message: error)
+                } else {
+                    self.presentHongguoCodeEntry(phone: phone)
+                }
+            }
+        })
+        present(alert, animated: true)
+    }
+
+    private func presentHongguoCodeEntry(phone: String) {
+        let alert = UIAlertController(title: "输入验证码", message: "已向 \(phone) 发送验证码", preferredStyle: .alert)
+        alert.addTextField { field in
+            field.placeholder = "短信验证码"
+            field.keyboardType = .numberPad
+            field.textContentType = .oneTimeCode
+        }
+        alert.addAction(UIAlertAction(title: "取消", style: .cancel))
+        alert.addAction(UIAlertAction(title: "登录", style: .default) { [weak self, weak alert] _ in
+            let code = (alert?.textFields?.first?.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !code.isEmpty else { return }
+            AppScreenHost.shared.loginWithPhone(phone: phone, code: code) { error in
+                guard let self else { return }
+                if let error {
+                    self.presentAppMarketNotice(title: "登录失败", message: error)
+                }
+            }
+        })
+        present(alert, animated: true)
+    }
+
+    private func presentAppMarketNotice(title: String, message: String) {
+        let alert = UIAlertController(title: title, message: message, preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "好", style: .default))
+        present(alert, animated: true)
     }
 
     @objc private func openHandlebarKeyConfig() {
@@ -1262,6 +1539,10 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     }
 
     private func triggerSilentHotspotJoinIfConfigured() {
+        guard !LANSimulator.isActive else {
+            log("局域网投屏模拟器：跳过自动加入极核热点（WiFi 绑定），保持当前局域网")
+            return
+        }
         guard !hotspotEntitlementUnavailable else { return }
         let ssid = (ssidField.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         guard !ssid.isEmpty else { return }
@@ -1360,7 +1641,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     }
 
     private func refreshNetworkSummary() {
-        let currentAnyIP = ReceiverConfiguration.localIPv4Address(inSameSubnet24As: Self.defaultZeehoAddress)
+        let currentAnyIP = ReceiverConfiguration.localIPv4Address(inSameSubnet24As: zeehoTargetAddress)
             ?? ReceiverConfiguration.wifiIPv4Address()
         if currentAnyIP != lastObservedWiFiIP {
             lastObservedWiFiIP = currentAnyIP
@@ -1369,11 +1650,15 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         }
 
         let boundSSID = (ssidField.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        if boundSSID.isEmpty {
+        if LANSimulator.isActive, let zeehoIP = currentStartupAddress {
+            wifiTileDot.backgroundColor = .systemGreen
+            wifiTileValue.text = zeehoIP
+            wifiTileValue.textColor = .systemGreen
+        } else if boundSSID.isEmpty {
             wifiTileDot.backgroundColor = .tertiaryLabel
             wifiTileValue.text = "未绑定"
             wifiTileValue.textColor = .secondaryLabel
-        } else if let zeehoIP = localCarPlayAddress {
+        } else if let zeehoIP = currentStartupAddress {
             if running && wifiDisconnectedSince != nil {
                 wifiTileDot.backgroundColor = .systemOrange
                 wifiTileValue.text = "已断开"
@@ -1393,7 +1678,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             wifiTileValue.textColor = .systemOrange
         }
 
-        if !running && !waitingForNetwork, let zeehoIP = localCarPlayAddress {
+        if !LANSimulator.isActive, !running && !waitingForNetwork, let zeehoIP = localCarPlayAddress {
             if failedAtStepIndex == 0 {
                 failedAtStepIndex = nil
                 failureBadgeText = nil
@@ -1545,7 +1830,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
                     self.log("MFi 身份未就绪，可在设置 › MFi 认证证书中导入或恢复默认证书。错误：\(error.localizedDescription)")
                 }
                 self.reloadVisibleSettings()
-                self.obdManager.startIfBound()
+                if !LANSimulator.isActive { self.obdManager.startIfBound() }
                 if self.identity != nil, let queuedReason = self.pendingAutoStartReason {
                     self.pendingAutoStartReason = nil
                     self.handleAutoStartTrigger(reason: queuedReason)
@@ -1573,6 +1858,10 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     }
 
     private func handleAutoStartTrigger(reason: String) {
+        if LANSimulator.isActive {
+            log("局域网投屏模拟器：忽略车机蓝牙自动唤醒（\(reason)），该模式不依赖蓝牙绑定")
+            return
+        }
         guard !running, !waitingForNetwork, !stoppingGracefully else {
             log("收到自动唤醒（\(reason)）：CarPlay 已在运行或正在连接，忽略重复触发")
             return
@@ -1587,6 +1876,10 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     }
 
     private func handleExternalStop(reason: String) {
+        if LANSimulator.isActive {
+            log("局域网投屏模拟器：忽略车机蓝牙外部停止（\(reason)），该模式不依赖蓝牙绑定")
+            return
+        }
         guard !stoppingGracefully else { return }
         if running {
             log("收到外部停止请求：\(reason)")
@@ -1610,7 +1903,77 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         UIApplication.shared.endBackgroundTask(task)
     }
 
+    /// 局域网投屏模拟器：纯调试路径，与真机链路完全隔离。
+    /// 跳过 WiFi 热点绑定（SSID / 密码 / 加入热点）、蓝牙绑定认证
+    /// （MFi 证书、iAP2 配件会话、车机蓝牙自动唤醒、CarPlay 控制连接看门狗），
+    /// 也不跑「极核热点断网自动关闭」看门狗；只把 ZeehoOutput 自绘画面推给 PC。
+    private func startSimulatorSession(autoTriggered: Bool, triggerReason: String?) {
+        if !restartingAutomatically { networkRestartCount = 0 }
+        networkStartupTask?.cancel()
+        networkStartupTask = nil
+        waitingForNetwork = false
+        failedAtStepIndex = nil
+        failureBadgeText = nil
+        autoStopBadgeText = nil
+        // MFi / CarPlay 两步在模拟器模式直接算完成（根本没有这两步）。
+        probeStep = .controlConnected
+        zeehoPhase = .idle
+        if !autoTriggered { view.endEditing(true) }
+        refreshNetworkSummary()
+
+        guard let local = LANSimulator.localAddress else {
+            setStatus("未连接局域网", badge: "请连接与 PC 同一个 Wi-Fi", tint: .systemOrange,
+                      symbol: "wifi.exclamationmark", pulsing: false)
+            log("局域网投屏模拟器：本机没有可用 Wi-Fi 地址，无法连接 \(LANSimulator.host):\(LANSimulator.port)")
+            return
+        }
+
+        var config = ReceiverConfiguration(
+            name: "ZYNPG_JH",
+            address: local,
+            ssid: "",
+            password: "",
+            wifiChannel: 36,
+            audioEnabled: false,
+            deviceID: ReceiverConfiguration.persistentDeviceID()
+        )
+        config.skipsWiFiJoin = true
+        configureDisplay(&config)
+        do {
+            try config.validate(requiresWiFiCredentials: false)
+        } catch {
+            setStatus("配置无效", badge: error.localizedDescription, tint: .systemRed,
+                      symbol: "exclamationmark.triangle.fill", pulsing: false)
+            return
+        }
+        // 不把空 SSID 写进 Wi-Fi 预设，只保存画面设置。
+        saveDisplaySettings()
+
+        log("局域网投屏模拟器：已跳过蓝牙绑定 / WiFi 热点绑定 / MFi 认证 / iAP2 CarPlay 会话（纯调试推流）")
+        log("局域网投屏模拟器：使用本机 \(local) → \(LANSimulator.host):\(LANSimulator.port)")
+
+        keepAlive.start()
+        running = true
+        receivedVideo = false
+        // 不启动断网看门狗：模拟器没有极核热点，Wi-Fi 变化不应触发「30 秒后自动关闭 CarPlay」。
+        stopDisconnectWatchdog()
+        setEditing(false)
+        applyUIState(animated: true)
+        UIApplication.shared.isIdleTimerDisabled = true
+        updateZeehoStatus("正在连接 \(LANSimulator.host):\(LANSimulator.port)…")
+
+        // 不建 RTSP 监听、不传 MFi 身份、不启动 sameDevice（iAP2 认证）。
+        receiver.onListening = nil
+        receiver.startSimulator(configuration: config)
+        // 不 watchStartupAddress：模拟器不因地址变化重启 CarPlay。
+        refreshConnectionSteps()
+    }
+
     private func startSession(autoTriggered: Bool, triggerReason: String?) {
+        if LANSimulator.isActive {
+            startSimulatorSession(autoTriggered: autoTriggered, triggerReason: triggerReason)
+            return
+        }
         if !restartingAutomatically { networkRestartCount = 0 }
         failedAtStepIndex = nil
         failureBadgeText = nil
@@ -1622,7 +1985,9 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         }
         refreshNetworkSummary()
 
-        guard !(ssidField.text ?? "").isEmpty else {
+        // 局域网投屏模拟器只关心同网段能否推到 PC，不要求绑定极核热点。
+        let simulator = LANSimulator.isActive
+        guard simulator || !(ssidField.text ?? "").isEmpty else {
             failedAtStepIndex = 0
             failureBadgeText = "未绑定 Wi-Fi"
             refreshConnectionSteps()
@@ -1640,7 +2005,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             }
             return
         }
-        guard openNetworkSwitch.isOn || !(passwordField.text ?? "").isEmpty else {
+        guard simulator || openNetworkSwitch.isOn || !(passwordField.text ?? "").isEmpty else {
             failedAtStepIndex = 0
             failureBadgeText = "缺少 Wi-Fi 密码"
             refreshConnectionSteps()
@@ -1666,23 +2031,37 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             beginAutoStartBackgroundTask()
         }
 
-        guard let address = localCarPlayAddress else {
-            waitForLocalNetwork(autoTriggered: autoTriggered, triggerReason: triggerReason)
-            return
+        let address: String
+        if simulator {
+            guard let local = LANSimulator.localAddress else {
+                setStatus("未连接局域网", badge: "请连接与 PC 同一个 Wi-Fi", tint: .systemOrange,
+                          symbol: "wifi.exclamationmark", pulsing: false)
+                log("局域网投屏模拟器：本机没有可用 Wi-Fi 地址，无法连接 \(LANSimulator.host)")
+                return
+            }
+            address = local
+            log("局域网投屏模拟器：使用本机 \(local) → \(LANSimulator.host):\(LANSimulator.port)")
+        } else {
+            guard let local = localCarPlayAddress else {
+                waitForLocalNetwork(autoTriggered: autoTriggered, triggerReason: triggerReason)
+                return
+            }
+            address = local
         }
 
         var config = ReceiverConfiguration(
             name: "ZYNPG_JH",
             address: address,
-            ssid: ssidField.text ?? "",
+            ssid: simulator ? "" : (ssidField.text ?? ""),
             password: password,
             wifiChannel: 36,
             audioEnabled: false,
             deviceID: ReceiverConfiguration.persistentDeviceID()
         )
+        config.skipsWiFiJoin = simulator
         configureDisplay(&config)
         do {
-            try config.validate()
+            try config.validate(requiresWiFiCredentials: !simulator)
         } catch {
             endAutoStartBackgroundTask()
             if !autoTriggered {
@@ -1691,7 +2070,10 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             setStatus("配置无效", badge: error.localizedDescription, tint: .systemRed, symbol: "exclamationmark.triangle.fill", pulsing: false)
             return
         }
-        guard saveSettings(config) else {
+        if simulator {
+            // 不能把空 SSID 写进 Wi-Fi 预设，只保存画面设置。
+            saveDisplaySettings()
+        } else if !saveSettings(config) {
             endAutoStartBackgroundTask()
             return
         }
@@ -1704,7 +2086,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         setEditing(false)
         applyUIState(animated: true)
         UIApplication.shared.isIdleTimerDisabled = true
-        updateZeehoStatus("正在连接 \(Self.defaultZeehoAddress)…")
+        updateZeehoStatus("正在连接 \(zeehoTargetAddress)…")
 
         if autoTriggered && UIApplication.shared.applicationState != .active {
             btAutoStartManager.postBackgroundWakeNotification(
@@ -1717,6 +2099,15 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         localStartupID = startupID
         receiver.onListening = { [weak self] port in
             guard let self, self.running, self.localStartupID == startupID else { return }
+            if LANSimulator.isActive {
+                // PC 上没有真正的车机，iOS 无处建立 CarPlay 会话；这里不再走 iAP2，
+                // 否则 30 秒等不到控制连接就会把整条推流关掉。应用市场/WorkBuddy 画面
+                // 由 ZeehoOutput 自绘直接推给 PC，不影响调试。
+                self.probeStep = .controlConnected
+                self.log("局域网投屏模拟器：跳过 CarPlay 会话（PC 端无车机），直接推应用画面")
+                self.refreshConnectionSteps()
+                return
+            }
             var live = config
             live.port = port
             self.sameDevice.start(configuration: live, identity: identity)
@@ -1725,10 +2116,15 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         watchStartupAddress(address)
     }
 
+    /// 当前推流用的本机地址：模拟器模式只看 Wi-Fi 在不在，不要求落在极核网段。
+    private var currentStartupAddress: String? {
+        LANSimulator.isActive ? LANSimulator.localAddress : localCarPlayAddress
+    }
+
     private var localCarPlayAddress: String? {
         let boundSSID = (ssidField.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         guard !boundSSID.isEmpty,
-              let ip = ReceiverConfiguration.localIPv4Address(inSameSubnet24As: Self.defaultZeehoAddress) else {
+              let ip = ReceiverConfiguration.localIPv4Address(inSameSubnet24As: self.zeehoTargetAddress) else {
             return nil
         }
         if let detected = detectedCurrentSSID, !detected.isEmpty, detected != boundSSID {
@@ -1804,7 +2200,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             for _ in 0..<90 {
                 try? await Task.sleep(nanoseconds: 400_000_000)
                 guard !Task.isCancelled, let self, self.running, !self.receivedVideo else { return }
-                let address = self.localCarPlayAddress
+                let address = self.currentStartupAddress
                 self.refreshNetworkSummary()
                 if address == nil { lostAddress = true }
                 if address != candidate { candidate = address; stableSamples = 0 }
@@ -1892,8 +2288,8 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     }
 
     private func evaluateDisconnectWatchdog() {
-        guard running, !stoppingGracefully else { return }
-        let lostWiFi = (localCarPlayAddress == nil)
+        guard running, !stoppingGracefully, !LANSimulator.isActive else { return }
+        let lostWiFi = (currentStartupAddress == nil)
         let lostZeeho = (zeehoPhase == .retrying)
         if lostWiFi || lostZeeho {
             let now = ProcessInfo.processInfo.systemUptime
@@ -2088,6 +2484,127 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         obdManager.setShowAllDevices(showAllBleSwitch.isOn)
     }
 
+    // MARK: - 局域网投屏模拟器（调试）
+
+    @objc private func lanSimulatorSwitchChanged() {
+        LANSimulator.isEnabled = lanSimulatorSwitch.isOn
+        if lanSimulatorSwitch.isOn, !LANSimulator.hasValidHost {
+            log("局域网投屏模拟器已开启，但还没有填写 PC 地址；请在「模拟器地址」里填 PC 的局域网 IP")
+            simulatorStatus.text = "先点「PC 地址」填上 Soft_Tool 顶栏的 IP，开关才会生效"
+        } else if lanSimulatorSwitch.isOn {
+            log("局域网投屏模拟器已开启，推流目标 \(LANSimulator.host):\(LANSimulator.port)（\(running ? "下次启动生效" : "启动后生效")）")
+            simulatorStatus.text = "\(LANSimulator.host):\(LANSimulator.port) · \(running ? "下次启动投屏生效" : "启动后生效")"
+        } else {
+            log("局域网投屏模拟器已关闭，恢复直连实车仪表 \(LANSimulator.defaultZeehoAddress)")
+            simulatorStatus.text = "已关闭，推流回到实车仪表 \(LANSimulator.defaultZeehoAddress)"
+        }
+        simulatorPageSwitch.isOn = lanSimulatorSwitch.isOn
+        // 只刷文字，不重建 cell：开关正在响应点击，整页 reload 会把控件从父视图里挪走并卡住页面。
+        (settingsNavigation?.topViewController as? SettingsPageController)?.refreshDetails()
+    }
+
+    @objc private func simulatorPageSwitchChanged() {
+        lanSimulatorSwitch.isOn = simulatorPageSwitch.isOn
+        lanSimulatorSwitchChanged()
+    }
+
+    /// 用弹窗输入地址，避开表格里的键盘 / cell 复用问题（之前在这一步卡死过）。
+    @objc private func simulatorEditHost() {
+        settingsNavigation?.view.endEditing(true)
+        let alert = UIAlertController(
+            title: "PC 地址",
+            message: "填 Soft_Tool 顶栏显示的本机 IP，端口固定 \(LANSimulator.port)。",
+            preferredStyle: .alert
+        )
+        alert.addTextField { field in
+            field.text = LANSimulator.host
+            field.placeholder = "例如 192.168.1.20"
+            field.keyboardType = .numbersAndPunctuation
+            field.autocapitalizationType = .none
+            field.autocorrectionType = .no
+            field.smartQuotesType = .no
+            field.smartDashesType = .no
+            field.clearButtonMode = .whileEditing
+        }
+        alert.addAction(UIAlertAction(title: "取消", style: .cancel))
+        alert.addAction(UIAlertAction(title: "保存", style: .default) { [weak self, weak alert] _ in
+            guard let self else { return }
+            let value = (alert?.textFields?.first?.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            self.applySimulatorHost(value)
+        })
+        (settingsNavigation ?? self).present(alert, animated: true)
+    }
+
+    private func applySimulatorHost(_ value: String) {
+        LANSimulator.host = value
+        if value.isEmpty {
+            simulatorStatus.text = "未填 PC 地址，模拟器开关不会生效"
+        } else if !LANSimulator.hasValidHost {
+            simulatorStatus.text = "「\(value)」不是有效 IPv4 地址，请照 Soft_Tool 顶栏填写"
+        } else if LANSimulator.isEnabled {
+            simulatorStatus.text = "已保存 \(value):\(LANSimulator.port) · \(running ? "下次启动投屏生效" : "启动后生效")"
+            log("局域网投屏模拟器目标地址改为 \(value):\(LANSimulator.port)")
+        } else {
+            simulatorStatus.text = "已保存 \(value):\(LANSimulator.port)，打开上面的开关后生效"
+        }
+        reloadVisibleSettings()
+    }
+
+    @objc private func simulatorProbePort() {
+        guard LANSimulator.hasValidHost else {
+            simulatorStatus.text = "先点「PC 地址」填一个有效 IPv4 再测试"
+            return
+        }
+        simulatorStatus.text = "正在探测 \(LANSimulator.host):\(LANSimulator.port)…"
+        LANSimulator.probe { [weak self] message in
+            self?.simulatorStatus.text = message
+        }
+    }
+
+    fileprivate func simulatorPage() -> SettingsPageController {
+        let editable = !running
+        let controller = page("局域网投屏模拟器") { [unowned self] in
+            simulatorPageSwitch.isOn = LANSimulator.isEnabled
+            var rows: [SettingsRow] = [
+                .control("启用局域网投屏模拟器", icon: ("desktopcomputer", .systemIndigo), simulatorPageSwitch),
+                .action("PC 地址", icon: ("network", .systemTeal), detail: {
+                    if LANSimulator.hasValidHost { return "\(LANSimulator.host) · \(LANSimulator.port)" }
+                    return LANSimulator.host.isEmpty ? "点一下填写 PC 的 IP" : "\(LANSimulator.host) · 格式不对"
+                }) { [unowned self] in
+                    self.simulatorEditHost()
+                }
+            ]
+            if editable {
+                rows.append(.action("测试连接（\(LANSimulator.port)）", icon: ("antenna.radiowaves.left.and.right", .systemTeal)) { [unowned self] in
+                    self.simulatorProbePort()
+                })
+            }
+            var sections = [
+                SettingsSection(footer: editable ? "地址与开关只管推流目标，不影响上车时的极核热点绑定。" : "CarPlay 运行中，改动会在下次启动投屏时生效。", rows),
+                SettingsSection("怎么用", footer: nil, [
+                    .guide("1. PC 打开 Soft_Tool", icon: ("1.circle.fill", .systemBlue),
+                           "勾选左侧「极核投屏模拟器（ZYNPG_JH）」，点「启动模拟终端」，记住顶栏显示的本机 IP。"),
+                    .guide("2. 手机与 PC 同一局域网", icon: ("2.circle.fill", .systemBlue),
+                           "不需要绑极核热点；手机连同一个 Wi-Fi 即可，PC 防火墙需放行 \(LANSimulator.port)。"),
+                    .guide("3. 这里填 PC 地址并启用", icon: ("3.circle.fill", .systemBlue),
+                           "点「PC 地址」填上一步的 PC IP，打开开关后回主界面点启动，画面会推到 PC。"),
+                    .guide("4. PC 键盘当把件", icon: ("4.circle.fill", .systemBlue),
+                           "Soft_Tool 窗口里 ↑↓ 移动、Enter 确认、Esc 返回、M 开合应用市场。")
+                ])
+            ]
+            if let local = LANSimulator.localAddress {
+                sections.append(SettingsSection("本机", footer: "调试时用这张网卡的地址启动，不要求绑定极核热点。", [
+                    .info("本机 Wi-Fi 地址", "\(local)")
+                ]))
+            }
+            if simulatorStatus.text?.isEmpty == false {
+                sections.append(SettingsSection([.note(simulatorStatus)]))
+            }
+            return sections
+        }
+        return controller
+    }
+
     override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
         super.traitCollectionDidChange(previousTraitCollection)
         if #unavailable(iOS 17.0) { applyAppearance() }
@@ -2144,6 +2661,8 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     }
 
     private func log(_ message: String) {
+        // 按应用归类写一份，设置页的「应用市场日志」与系统 os_log 都能看到。
+        AppDebugLog.shared.logAuto(message)
         let timestamp = Self.logTimeFormatter.string(from: Date())
         lines.append("\(timestamp)  \(message)")
         if lines.count > 200 { lines.removeFirst(lines.count - 200) }
@@ -2207,6 +2726,11 @@ extension ReceiverViewController {
 
         showAllBleSwitch.isOn = false
         showAllBleSwitch.addTarget(self, action: #selector(showAllBleSwitchChanged), for: .valueChanged)
+
+        lanSimulatorSwitch.isOn = LANSimulator.isEnabled
+        lanSimulatorSwitch.addTarget(self, action: #selector(lanSimulatorSwitchChanged), for: .valueChanged)
+        simulatorPageSwitch.isOn = LANSimulator.isEnabled
+        simulatorPageSwitch.addTarget(self, action: #selector(simulatorPageSwitchChanged), for: .valueChanged)
 
         passwordField.isSecureTextEntry = true
         passwordField.textContentType = .password
@@ -2313,6 +2837,13 @@ extension ReceiverViewController {
                     .control("CarPlay 图标大小", icon: ("square.grid.2x2.fill", .systemPurple), iconSizeControl),
                     .control("CarPlay 外观", icon: ("circle.lefthalf.filled", .systemBlue), appearanceControl)
                 ]),
+                SettingsSection("调试（默认关闭）", footer: "「局域网投屏模拟器」打开后，1024×600 画面推到同一局域网的 PC（Soft_Tool 勾选「极核投屏模拟器」并启动），不需要极核仪表和极核热点，用来调试应用市场与 WorkBuddy；关闭时仍直连 \(Self.defaultZeehoAddress)。", [
+                    .control("局域网投屏模拟器", icon: ("desktopcomputer", .systemIndigo), lanSimulatorSwitch),
+                    .page("模拟器地址", icon: ("network", .systemTeal), detail: {
+                        LANSimulator.isActive ? "\(LANSimulator.host):\(LANSimulator.port) · 已启用"
+                            : LANSimulator.isEnabled ? "未填地址 · 不生效" : "未启用"
+                    }) { [unowned self] in self.simulatorPage() }
+                ]),
                 SettingsSection("固件、证书与日志", [
                     .page("Wi-Fi 固件 OTA", icon: ("arrow.down.circle.fill", .systemGray), detail: {
                         ZeehoWiFiOTAClient.shared.isEnabled ? "已启用" : "未启用"
@@ -2320,7 +2851,10 @@ extension ReceiverViewController {
                     .page("MFi 认证证书", icon: ("key.fill", .systemGreen), detail: { [unowned self] in
                         self.identity != nil ? self.identitySourceLabel : "未导入"
                     }) { [unowned self] in self.identityPage() },
-                    .page("运行日志", icon: ("doc.text.fill", .systemGray)) { [unowned self] in self.logPage() }
+                    .page("运行日志", icon: ("doc.text.fill", .systemGray)) { [unowned self] in self.logPage() },
+                    .page("应用市场日志", icon: ("square.grid.2x2.fill", .systemPurple), detail: {
+                        "市场 / 红果 / WorkBuddy / 按键 · \(AppDebugLog.shared.recent().count) 条"
+                    }) { [unowned self] in self.appLogPage() }
                 ])
             ]
         }
@@ -2915,6 +3449,58 @@ extension ReceiverViewController {
         return controller
     }
 
+    /// 应用市场专用日志页：按 市场 / 红果 / WorkBuddy / 按键 分类过滤。
+    private func appLogPage() -> SettingsPageController {
+        let filter = UISegmentedControl(items: ["全部", "市场", "红果", "WorkBuddy", "按键"])
+        filter.selectedSegmentIndex = appLogFilterIndex
+        filter.addTarget(self, action: #selector(appLogFilterChanged(_:)), for: .valueChanged)
+
+        appLogView.isEditable = false
+        appLogView.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
+        appLogView.backgroundColor = .secondarySystemBackground
+        appLogView.layer.cornerRadius = 12
+        appLogView.heightAnchor.constraint(equalToConstant: 380).isActive = true
+
+        let stack = UIStackView(arrangedSubviews: [filter, appLogView])
+        stack.axis = .vertical
+        stack.spacing = 8
+
+        let controller = page("应用市场日志") { [unowned self] in
+            [
+                SettingsSection(footer: "每个应用独立分类，同时写入系统 os_log（subsystem: local.zynpg.jh.appmarket），可用 syslog 抓取。", [.view(stack)]),
+                SettingsSection([
+                    .action("复制当前分类日志", icon: ("doc.on.doc.fill", .systemBlue)) { [unowned self] in
+                        UIPasteboard.general.string = AppDebugLog.shared.text(filter: self.selectedAppLogFilter())
+                        self.alert("已复制", "当前分类日志已复制到剪贴板。")
+                    },
+                    .action("清空应用市场日志", icon: ("trash.fill", .systemRed), destructive: true) { [unowned self] in
+                        AppDebugLog.shared.clear()
+                        self.refreshAppLogView()
+                    }
+                ])
+            ]
+        }
+        controller.onAppear = { [unowned self] in self.refreshAppLogView() }
+        return controller
+    }
+
+    private func selectedAppLogFilter() -> Set<AppLogCategory>? {
+        guard appLogFilterIndex > 0 else { return nil }
+        return [AppLogCategory.allCases[appLogFilterIndex - 1]]
+    }
+
+    @objc private func appLogFilterChanged(_ sender: UISegmentedControl) {
+        appLogFilterIndex = sender.selectedSegmentIndex
+        refreshAppLogView()
+    }
+
+    private func refreshAppLogView() {
+        appLogView.text = AppDebugLog.shared.text(filter: selectedAppLogFilter())
+        if !appLogView.text.isEmpty {
+            appLogView.scrollRangeToVisible(NSRange(location: appLogView.text.utf16.count - 1, length: 1))
+        }
+    }
+
     private func logPage() -> SettingsPageController {
         let controller = page("运行日志") { [unowned self] in
             [
@@ -2951,6 +3537,8 @@ private final class ConnectionStepView: UIView {
     private let checkIcon = UIImageView()
     private let spinner = UIActivityIndicatorView(style: .medium)
     private let titleLabel = UILabel()
+
+    func setTitle(_ title: String) { titleLabel.text = title }
 
     init(index: Int, title: String) {
         self.index = index

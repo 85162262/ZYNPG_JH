@@ -131,30 +131,52 @@ final class NativeReceiver {
         queue.async { [weak self] in
             guard let self else { return }
             self.stopOnQueue()
-            self.fusionEnteredAt = configuration.ultraDisplayMode == .fusionMap ? ProcessInfo.processInfo.systemUptime : nil
-            if let target = configuration.zeehoAddress {
-                let phone = configuration.zeehoPhoneInfo ?? ZeehoPhoneInfo(package: Bundle.main.bundleIdentifier ?? "ZYNPG_JH",
-                    versionCode: Int(Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "0") ?? 0,
-                    model: "iPhone", systemVersion: ProcessInfo.processInfo.operatingSystemVersionString,
-                    width: configuration.width, height: configuration.height, rotation: 1)
-                self.zeeho.setUltraDisplayMode(configuration.ultraDisplayMode)
-                self.zeeho.start(localAddress: configuration.address, targetAddress: target, phone: phone,
-                    targetFPS: configuration.zeehoFPS,
-                    keyControlEnabled: configuration.zeehoKeyControlEnabled,
-                    keyMap: configuration.zeehoKeyMap,
-                    customLeftDoubleTapAction: configuration.zeehoCustomLeftDoubleTapAction,
-                    onState: { [weak self] in self?.onZeehoState?($0) },
-                    onPhase: { [weak self] in self?.onZeehoPhase?($0) },
-                    onLog: { [weak self] in self?.log($0) },
-                    requestKeyframe: { [weak self] in self?.requestKeyFrame(reason: "极核解码恢复") },
-                    requestAltKeyframe: { [weak self] in self?.requestAltKeyFrame(reason: "极核副屏解码恢复") },
-                    onControl: { [weak self] in self?.press($0) })
-            }
+            self.startZeehoOutput(configuration)
+            // 真机模式才会建立 RTSP 监听并走 MFi / iAP2 配件认证。
             do { self.airPlayIdentity = try AirPlayCredentials() }
             catch { self.fail("AirPlay 身份创建失败：\(error.localizedDescription)"); return }
-            self.log("无本机渲染模式：请求 \(configuration.width)×\(configuration.height) @ \(configuration.maxFPS) FPS \(configuration.videoCodec.displayName)（极核 \(configuration.zeehoFPS) FPS）；音频走 iPhone/蓝牙")
             self.listen(configuration: configuration, identity: identity, port: configuration.port, onReady: listening)
         }
+    }
+
+    /// 局域网投屏模拟器：只启动极核自绘推流。
+    /// 不建 RTSP 监听、不加载 MFi 证书、不发起 iAP2 / CarPlay 会话，
+    /// 因此「蓝牙绑定、WiFi 热点绑定、配件认证」在这一模式下全部跳过。
+    func startSimulator(configuration: ReceiverConfiguration) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.stopOnQueue()
+            self.startZeehoOutput(configuration)
+            self.log("局域网投屏模拟器：仅启动极核自绘推流（已跳过蓝牙 / WiFi 绑定与 MFi / iAP2 / CarPlay 认证，不建 RTSP 监听）")
+        }
+    }
+
+    /// 极核自绘输出：真机与模拟器两条路径共用，包含应用市场画面源与把件回调。
+    private func startZeehoOutput(_ configuration: ReceiverConfiguration) {
+        fusionEnteredAt = configuration.ultraDisplayMode == .fusionMap ? ProcessInfo.processInfo.systemUptime : nil
+        guard let target = configuration.zeehoAddress else { return }
+        let phone = configuration.zeehoPhoneInfo ?? ZeehoPhoneInfo(package: Bundle.main.bundleIdentifier ?? "ZYNPG_JH",
+            versionCode: Int(Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "0") ?? 0,
+            model: "iPhone", systemVersion: ProcessInfo.processInfo.operatingSystemVersionString,
+            width: configuration.width, height: configuration.height, rotation: 1)
+        zeeho.setUltraDisplayMode(configuration.ultraDisplayMode)
+        // 应用市场占前台时整屏接管；应用不在前台时返回 nil，推流继续走仪表模式。
+        zeeho.setAppScreenProvider {
+            let host = AppScreenHost.shared
+            return host.isActive ? host.currentFrame() : nil
+        }
+        zeeho.start(localAddress: configuration.address, targetAddress: target, phone: phone,
+            targetFPS: configuration.zeehoFPS,
+            keyControlEnabled: configuration.zeehoKeyControlEnabled,
+            keyMap: configuration.zeehoKeyMap,
+            customLeftDoubleTapAction: configuration.zeehoCustomLeftDoubleTapAction,
+            onState: { [weak self] in self?.onZeehoState?($0) },
+            onPhase: { [weak self] in self?.onZeehoPhase?($0) },
+            onLog: { [weak self] in self?.log($0) },
+            requestKeyframe: { [weak self] in self?.requestKeyFrame(reason: "极核解码恢复") },
+            requestAltKeyframe: { [weak self] in self?.requestAltKeyFrame(reason: "极核副屏解码恢复") },
+            onControl: { [weak self] in self?.press($0) })
+        log("无本机渲染模式：请求 \(configuration.width)×\(configuration.height) @ \(configuration.maxFPS) FPS \(configuration.videoCodec.displayName)（极核 \(configuration.zeehoFPS) FPS）；音频走 iPhone/蓝牙")
     }
 
     private func listen(configuration: ReceiverConfiguration, identity: AccessoryIdentity, port: UInt16?, onReady: ((UInt16) -> Void)?) {
@@ -241,6 +263,22 @@ final class NativeReceiver {
     private var activeMedia: CarPlayMediaSession? { sessions.values.first(where: { $0.media != nil })?.media }
 
     func press(_ control: CarPlayControl) {
+        // 应用市场的专用键：无论应用是否前台都直接开合，不注入 CarPlay。
+        // 把件手势在 `ZeehoKeyTranslator` 的私有队列上派发，而 `activate()` 会往
+        // 主 RunLoop 挂刷新 Timer、并更新界面状态，必须切到主线程执行。
+        if control == .openAppMarket {
+            if Thread.isMainThread {
+                toggleAppMarket()
+            } else {
+                DispatchQueue.main.async { [weak self] in self?.toggleAppMarket() }
+            }
+            return
+        }
+        // 应用市场占前台时，把件先交给应用自己：上下移动、SET 确认、BACK 退出。
+        // 应用不消费的按键才会落到 CarPlay 注入逻辑。
+        if AppScreenHost.shared.isActive, AppScreenHost.shared.handleOnMain(control) {
+            return
+        }
         let current = zeeho.currentUltraDisplayMode()
         if control == .toggleUltraCluster {
             let next: ReceiverConfiguration.UltraDisplayMode = (current == .fusionMap || current == .fullCluster) ? .overlayBar : .fusionMap
@@ -288,8 +326,17 @@ final class NativeReceiver {
             case .next: media.pressHID(CarPlayInfo.HID.media, Data([CarPlayInfo.MediaKey.next.rawValue]), release: Data([0]))
             case .siri: media.requestSiri()
             case .hookSwitch: media.pressHID(CarPlayInfo.HID.telephony, Data([CarPlayInfo.TelephonyKey.hookSwitch.rawValue]), release: Data([0]))
-            case .toggleUltraCluster: break
+            case .toggleUltraCluster, .openAppMarket: break
             }
+        }
+    }
+
+    private func toggleAppMarket() {
+        let host = AppScreenHost.shared
+        if host.isActive {
+            host.deactivate()
+        } else {
+            host.activate()
         }
     }
 

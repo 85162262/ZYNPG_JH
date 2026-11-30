@@ -1,5 +1,7 @@
 import CoreImage
+import CoreGraphics
 import Foundation
+import UIKit
 import VideoToolbox
 
 enum ZeehoStreamPhase: Equatable, Sendable {
@@ -49,6 +51,8 @@ final class ZeehoOutput {
     private var keyMap: ZeehoKeyMapConfig = ZeehoKeyMapConfig.load()
     private var telemetryProvider: TelemetryProvider?
     private var fusionOverlayProvider: FusionOverlayProvider?
+    /// 应用市场前台时由 `AppScreenHost` 提供整屏画面。
+    private var appScreenProvider: (() -> CVPixelBuffer?)?
     private var session: Session?
 
     deinit { stop() }
@@ -72,6 +76,11 @@ final class ZeehoOutput {
         session?.setFusionOverlayProvider(provider)
     }
 
+    func setAppScreenProvider(_ provider: (() -> CVPixelBuffer?)?) {
+        configLock.withLock { appScreenProvider = provider }
+        session?.setAppScreenProvider(provider)
+    }
+
     func updateKeyMap(_ newMap: ZeehoKeyMapConfig) {
         configLock.withLock { keyMap = newMap }
         session?.updateKeyMap(newMap)
@@ -88,9 +97,9 @@ final class ZeehoOutput {
                requestAltKeyframe: @escaping () -> Void = {},
                onControl: ((CarPlayControl) -> Void)? = nil) {
         stop()
-        let (initialMode, initialProvider, initialFusionProvider, storedMap) = configLock.withLock {
+        let (initialMode, initialProvider, initialFusionProvider, storedMap, initialAppProvider) = configLock.withLock {
             if let keyMap { self.keyMap = keyMap }
-            return (ultraMode, telemetryProvider, fusionOverlayProvider, self.keyMap)
+            return (ultraMode, telemetryProvider, fusionOverlayProvider, self.keyMap, appScreenProvider)
         }
         let resolvedMap: ZeehoKeyMapConfig = keyMap ?? {
             var m = storedMap
@@ -108,6 +117,7 @@ final class ZeehoOutput {
                            requestKeyframe: requestKeyframe, requestAltKeyframe: requestAltKeyframe,
                            onControl: onControl)
         session = next
+        next.setAppScreenProvider(initialAppProvider)
         next.start()
     }
 
@@ -435,6 +445,8 @@ final class ZeehoOutput {
         private var ultraMode: ReceiverConfiguration.UltraDisplayMode
         private var telemetryProvider: TelemetryProvider?
         private var fusionOverlayProvider: FusionOverlayProvider?
+        /// 应用市场前台时提供整屏画面，优先级高于所有仪表模式。
+        private var appScreenProvider: (() -> CVPixelBuffer?)?
         private let ultraRenderer = ZeehoUltraRenderer()
 
         init(queue: DispatchQueue, altQueue: DispatchQueue, localAddress: String, targetAddress: String,
@@ -502,6 +514,10 @@ final class ZeehoOutput {
             lock.withLock { fusionOverlayProvider = provider }
         }
 
+        func setAppScreenProvider(_ provider: (() -> CVPixelBuffer?)?) {
+            lock.withLock { appScreenProvider = provider }
+        }
+
         private func handleKeyEvent(_ event: ZeehoKeyEvent) {
             guard active else { return }
             guard keyControlEnabled else {
@@ -553,9 +569,16 @@ final class ZeehoOutput {
                         var nextFrame = ProcessInfo.processInfo.systemUptime
                         while active {
                             try current.checkHealth()
-                            let (mode, provider, fusionProvider) = lock.withLock { (ultraMode, telemetryProvider, fusionOverlayProvider) }
+                            let (mode, provider, fusionProvider, appProvider) = lock.withLock {
+                                (ultraMode, telemetryProvider, fusionOverlayProvider, appScreenProvider)
+                            }
+                            // 应用前台时整屏由应用自己绘制，不再要求 CarPlay 主画面就绪。
+                            let appFrame = appProvider?()
                             let requiresMainFrame = (mode == .overlayBar || mode == .off)
-                            if requiresMainFrame && mainSlot.currentLatest() == nil {
+                            // 模拟器模式没有 CarPlay 画面源，未进应用市场时用占位帧顶着，
+                            // 否则一直不发帧，PC 侧 6 秒拉不到帧就会把会话关掉。
+                            let idleFallback = LANSimulator.isActive
+                            if appFrame == nil && requiresMainFrame && !idleFallback && mainSlot.currentLatest() == nil {
                                 Thread.sleep(forTimeInterval: 0.01)
                                 continue
                             }
@@ -566,6 +589,12 @@ final class ZeehoOutput {
                             guard active else { break }
 
                             let buildFrame: () -> CVPixelBuffer? = {
+                                if let appFrame { return appFrame }
+                                // 局域网模拟器没有 CarPlay 画面源：所有仪表模式都要有兜底帧。
+                                // 否则 .overlayBar / .off 会因为 mainSlot 为空而编码不出首帧，
+                                // 3 秒恢复超时后 close() 发「停止投屏」→ PC early eof → 重新探针，
+                                // 表现就是握手成功后每 3~4 秒断一次。占位帧只生成一次并缓存。
+                                let fallback = LANSimulator.isActive ? self.simulatorIdleFrameImage() : nil
                                 let nowWall = Date().timeIntervalSince1970
                                 let nowUptime = ProcessInfo.processInfo.systemUptime
                                 switch mode {
@@ -581,7 +610,7 @@ final class ZeehoOutput {
                                         boundName: snap.boundName,
                                         now: nowWall,
                                         overlayState: overlayState
-                                    )
+                                    ) ?? fallback
                                 case .fullCluster:
                                     let snap = provider?() ?? (.empty, false, nil)
                                     let overlayState = fusionProvider?(mode, nowUptime) ?? .empty
@@ -591,9 +620,9 @@ final class ZeehoOutput {
                                         boundName: snap.boundName,
                                         now: nowWall,
                                         overlayState: overlayState
-                                    )
+                                    ) ?? fallback
                                 case .overlayBar:
-                                    guard let base = self.mainSlot.currentLatest() else { return nil }
+                                    guard let base = self.mainSlot.currentLatest() ?? fallback else { return nil }
                                     let fitted = (try? self.fittedImage(base)) ?? base
                                     let snap = provider?() ?? (.empty, false, nil)
                                     return self.ultraRenderer.compositeOverlay(
@@ -602,9 +631,9 @@ final class ZeehoOutput {
                                         connected: snap.connected,
                                         boundName: snap.boundName,
                                         now: nowWall
-                                    )
+                                    ) ?? fallback
                                 case .off:
-                                    return self.mainSlot.currentLatest()
+                                    return self.mainSlot.currentLatest() ?? fallback
                                 }
                             }
 
@@ -612,11 +641,15 @@ final class ZeehoOutput {
                                 encodeFrameBuffer($0, at: ProcessInfo.processInfo.systemUptime, forceKeyframe: first)
                             }
                             let statusLabel: String
-                            switch mode {
-                            case .fusionMap: statusLabel = "正在投屏 · 融合地图仪表 · \(targetFPS) FPS"
-                            case .fullCluster: statusLabel = "正在投屏 · 全屏数字仪表 · \(targetFPS) FPS"
-                            case .overlayBar: statusLabel = "正在投屏 · CarPlay + 悬浮条 · \(targetFPS) FPS"
-                            case .off: statusLabel = "正在投屏 · 1024×600 · \(targetFPS) FPS"
+                            if appFrame != nil {
+                                statusLabel = "正在投屏 · 应用市场 · \(targetFPS) FPS"
+                            } else {
+                                switch mode {
+                                case .fusionMap: statusLabel = "正在投屏 · 融合地图仪表 · \(targetFPS) FPS"
+                                case .fullCluster: statusLabel = "正在投屏 · 全屏数字仪表 · \(targetFPS) FPS"
+                                case .overlayBar: statusLabel = "正在投屏 · CarPlay + 悬浮条 · \(targetFPS) FPS"
+                                case .off: statusLabel = "正在投屏 · 1024×600 · \(targetFPS) FPS"
+                                }
                             }
                             guard let result else {
                                 var recovered = buildFrame().flatMap {
@@ -656,7 +689,8 @@ final class ZeehoOutput {
                         }
                         report("极核连接失败：\(error.localizedDescription)（第 \(failures) 次重试中）")
                         reportPhase(.retrying)
-                        let delay = failures == 1 ? 1.0 : 1.5
+                        // 模式不对（PC 还在 Soft_Motor）会一直失败，退避逐步拉长，别把日志刷爆。
+                        let delay: TimeInterval = failures <= 1 ? 1.0 : min(1.5 + Double(failures - 2) * 0.5, 5.0)
                         let deadline = ProcessInfo.processInfo.systemUptime + delay
                         while active && ProcessInfo.processInfo.systemUptime < deadline {
                             Thread.sleep(forTimeInterval: 0.1)
@@ -737,6 +771,51 @@ final class ZeehoOutput {
                 logEncodeFailure(error, at: now)
                 return nil
             }
+        }
+
+        /// 模拟器模式的占位画面：应用市场没打开、也没有 CarPlay 帧时推这一帧。
+        /// 只画一次并缓存，之后每帧直接复用同一个像素缓冲。
+        private var simulatorIdleFrame: CVPixelBuffer?
+
+        private func simulatorIdleFrameImage() -> CVPixelBuffer? {
+            if let cached = simulatorIdleFrame { return cached }
+            let width = ZeehoOutput.width, height = ZeehoOutput.height
+            let size = CGSize(width: width, height: height)
+            var buffer: CVPixelBuffer?
+            let attrs = [kCVPixelBufferIOSurfacePropertiesKey: [:]] as CFDictionary
+            guard CVPixelBufferCreate(kCFAllocatorDefault, width, height,
+                                      kCVPixelFormatType_32BGRA, attrs, &buffer) == kCVReturnSuccess,
+                  let buffer else { return nil }
+            CVPixelBufferLockBaseAddress(buffer, [])
+            defer { CVPixelBufferUnlockBaseAddress(buffer, []) }
+            guard let base = CVPixelBufferGetBaseAddress(buffer),
+                  let ctx = CGContext(data: base, width: width, height: height,
+                                      bitsPerComponent: 8, bytesPerRow: CVPixelBufferGetBytesPerRow(buffer),
+                                      space: CGColorSpaceCreateDeviceRGB(),
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue
+                                          | CGBitmapInfo.byteOrder32Little.rawValue) else { return nil }
+            // 位图上下文原点在左下，翻转后按 UIKit 坐标绘制。
+            ctx.translateBy(x: 0, y: CGFloat(height))
+            ctx.scaleBy(x: 1, y: -1)
+            // 直接画进像素缓冲：不经过 UIGraphicsImageRenderer → UIImage.cgImage 转换，
+            // 后台线程上也能稳定拿到非 nil 的占位帧（拿不到就会 3 秒后断开会话）。
+            UIGraphicsPushContext(ctx)
+            defer { UIGraphicsPopContext() }
+            UIColor(white: 0.05, alpha: 1).setFill()
+            UIBezierPath(rect: CGRect(origin: .zero, size: size)).fill()
+            let box = CGRect(x: size.width / 2 - 380, y: size.height / 2 - 96, width: 760, height: 192)
+            UIColor(white: 1, alpha: 0.05).setFill()
+            UIBezierPath(roundedRect: box, cornerRadius: 20).fill()
+            let title = "局域网投屏模拟器 · 已连接 PC"
+            (title as NSString).draw(at: CGPoint(x: box.minX + 40, y: box.minY + 46),
+                withAttributes: [.font: UIFont.systemFont(ofSize: 30, weight: .semibold),
+                                 .foregroundColor: UIColor.white])
+            let hint = "PC 端 —— ↑↓ 选择 · Enter 确认 · Esc 返回 · M 打开应用市场"
+            (hint as NSString).draw(at: CGPoint(x: box.minX + 40, y: box.minY + 104),
+                withAttributes: [.font: UIFont.systemFont(ofSize: 20, weight: .regular),
+                                 .foregroundColor: UIColor(white: 1, alpha: 0.62)])
+            simulatorIdleFrame = buffer
+            return buffer
         }
 
         private func fittedImage(_ image: CVPixelBuffer) throws -> CVPixelBuffer {

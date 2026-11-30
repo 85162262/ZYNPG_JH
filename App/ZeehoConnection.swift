@@ -80,14 +80,43 @@ final class ZeehoConnection: @unchecked Sendable {
         log("极核 TCP 已监听 \(localIP):\(ports.control)/\(ports.auxiliary)/\(ports.video)，正在协商")
         let announcement = try tracked(ZeehoSocket.create())
         defer { announcement.close() }
-        try announcement.connect(localIP: localIP, remoteIP: targetIP, port: ports.announcement)
+        do {
+            try announcement.connect(localIP: localIP, remoteIP: targetIP, port: ports.announcement)
+        } catch {
+            throw connectFailure(error)
+        }
         try announcement.write(ZeehoProtocol.control(0x70000010, payload: ZeehoProtocol.json([
             "phoneType": "iOS", "packageName": phone.package
         ])))
-        let reply = try ZeehoProtocol.readControl { try announcement.readExactly($0, timeout: 3) }
-        guard reply.command == 0x70000011,
-              try ZeehoProtocol.object(reply.payload)["status"] as? Bool == true else {
-            throw ZeehoError.protocolFailure("仪表未接受 iOS 投屏请求")
+        log("已连上 \(targetIP):\(ports.announcement)，等探针应答…")
+        let reply: ZeehoProtocol.Control
+        do {
+            reply = try ZeehoProtocol.readControl { try announcement.readExactly($0, timeout: 3) }
+        } catch {
+            throw probeFailure(error)
+        }
+        guard reply.command == 0x70000011 else {
+            throw ZeehoError.protocolFailure(String(format: "探针应答命令 0x%08x 不是 0x70000011", reply.command))
+        }
+        // Soft_Tool 的另一套「Soft_Motor 局域网投屏」用的是同一对探针命令，
+        // 但应答是 16 个 0 字节；收到这种应答说明 PC 上没切到极核模式。
+        if reply.payload.isEmpty || reply.payload.allSatisfy({ $0 == 0 }) {
+            throw ZeehoError.protocolFailure(
+                "Soft_Tool 现在是 Soft_Motor 投屏模式（回的是 16 个 0）。请勾选左侧「极核投屏模拟器（ZYNPG_JH）」后重新点「启动模拟终端」；"
+                + "若已经勾了，说明 10930 还被另一个旧的 soft_tool.exe 占着，请把它们全部关掉再启动")
+        }
+        // 实车回 {"status":true}；PC 模拟器（Soft_Tool）也回同样的 JSON。
+        // 这里对格式宽容一点，并把原始载荷打进日志，便于定位模拟器侧差异。
+        if let object = try? ZeehoProtocol.object(reply.payload) {
+            if let status = object["status"] as? Bool, !status {
+                throw ZeehoError.protocolFailure("仪表未接受 iOS 投屏请求")
+            }
+        } else if reply.payload.isEmpty {
+            log("仪表探针应答无载荷，按已接受继续协商")
+        } else {
+            let hex = reply.payload.prefix(48).map { String(format: "%02X", $0) }.joined(separator: " ")
+            let text = String(data: reply.payload, encoding: .utf8) ?? "<非 UTF-8>"
+            log("仪表探针应答不是 JSON（\(reply.payload.count) 字节）：\(text.prefix(80)) [\(hex)]，按已接受继续协商")
         }
         let deadline = Date().addingTimeInterval(20)
         condition.lock()
@@ -95,8 +124,54 @@ final class ZeehoConnection: @unchecked Sendable {
         while !closed && failure == nil && (signedHUID == nil || video == nil || !mediaStarted || reverseControl == nil) {
             if !condition.wait(until: deadline) { throw ZeehoError.timeout("媒体会话未就绪，请退出官方投屏并重新开启仪表投屏") }
         }
+        if failure == nil, closed {
+            throw ZeehoError.protocolFailure(
+                "PC 在媒体协商中途关掉了连接：没收到身份请求(0x10010)/媒体配置(0x10)/媒体启动(0x70)。"
+                + "多半是 PC 侧会话已结束或 10930 上不是极核模拟器，看一眼 Soft_Tool 日志面板")
+        }
         try checkLocked()
         log("极核 媒体协商完成，等待仪表逐帧请求")
+    }
+
+    /// 连 10930 失败时给出能直接照做的提示（超时多半是没人监听 + 防火墙丢包）。
+    private func connectFailure(_ error: Error) -> Error {
+        if let zeeho = error as? ZeehoError {
+            switch zeeho {
+            case .timeout:
+                return ZeehoError.protocolFailure(
+                    "连不上 \(targetIP):\(ports.announcement)（3 秒超时，SYN 没有应答）。"
+                    + "说明 PC 上 10930 没人监听：Soft_Tool 还没点「启动模拟终端」，或点了但停在 Soft_Motor/已停止。"
+                    + "请确认 Soft_Tool 顶栏是「运行中：极核模拟器 · ZYNPG_JH」")
+            case .system(_, 61):
+                return ZeehoError.protocolFailure(
+                    "PC 的 \(targetIP):\(ports.announcement) 拒绝连接：端口没有监听。"
+                    + "回 Soft_Tool 点「启动模拟终端」，顶栏要显示「运行中：极核模拟器 · ZYNPG_JH」")
+            case .channel(_, let inner):
+                return connectFailure(inner)
+            default:
+                break
+            }
+        }
+        return ZeehoError.channel("连接模拟器 \(targetIP):\(ports.announcement)", error)
+    }
+
+    /// 把探针阶段的底层错误翻成能直接照做的提示。
+    private func probeFailure(_ error: Error) -> Error {
+        guard let zeeho = error as? ZeehoError else {
+            return ZeehoError.channel("等待探针应答", error)
+        }
+        switch zeeho {
+        case .closed:
+            return ZeehoError.protocolFailure(
+                "PC 在回探针之前就把连接断了（\(targetIP):\(ports.announcement) 没有 ACK）。"
+                + "这说明 10930 上跑的不是极核模拟器：请关掉所有 soft_tool.exe，重新启动时先勾左侧「极核投屏模拟器（ZYNPG_JH）」再点「启动模拟终端」")
+        case .timeout:
+            return ZeehoError.protocolFailure(
+                "3 秒内没等到探针应答（\(targetIP):\(ports.announcement)）。"
+                + "确认 Soft_Tool 已点「启动模拟终端」、左侧显示「极核模拟器 · 监听 0.0.0.0:10930」，且 Windows 防火墙放行 10930")
+        default:
+            return ZeehoError.channel("等待探针应答", error)
+        }
     }
 
     func waitForH264Request() throws {
@@ -378,9 +453,21 @@ final class ZeehoConnection: @unchecked Sendable {
                 }
                 let signature = signedHUID, huid = self.huid, identity = self.identity
                 condition.unlock()
-                guard let signature, let huid, let identity,
-                      let echoed = Data(base64Encoded: request.payload.dropFirst(32), options: .ignoreUnknownCharacters),
-                      echoed == signature else { throw ZeehoError.protocolFailure("媒体身份回显不匹配") }
+                guard let signature, let huid, let identity else { throw ZeehoError.closed }
+                // 回显有两种写法：原厂是 base64 文本，PC 模拟器早期直接贴裸签名。
+                // 先按裸字节日比，再按 base64 比，两种都认，避免模拟器/实车任一端写法不同就协商失败。
+                let tail = Data(request.payload.dropFirst(32))
+                let echoed: Data
+                if tail == signature {
+                    echoed = tail
+                } else if let decoded = Data(base64Encoded: tail, options: .ignoreUnknownCharacters),
+                          decoded == signature {
+                    echoed = decoded
+                } else {
+                    let text = String(data: tail, encoding: .utf8) ?? "<非 UTF-8>"
+                    log("媒体身份回显不匹配：载荷 \(request.payload.count)B，尾部 \(tail.count)B（\(text.prefix(24))…），本机签名 \(signature.count)B")
+                    throw ZeehoError.protocolFailure("媒体身份回显不匹配")
+                }
                 try identity.verify(echoed, huid: huid)
                 payload.appendLE(UInt32(2))
                 payload.appendLE(UInt16(profile.width))

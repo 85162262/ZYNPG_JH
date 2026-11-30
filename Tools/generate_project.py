@@ -138,6 +138,22 @@ for scope in ['project', 'target']:
                 value = os.environ.get(environment, local_settings.get(name, {}).get(key, settings.get(key)))
                 if value is not None:
                     settings[key] = value
+            # 红果核心以 C 静态库形式放进 Frameworks/（scripts/build_ios_core.sh 产出）。
+            # 没有这个库时工程照常可编：Swift 侧用 dlsym 解析符号，市场会显示“核心未安装”。
+            #
+            # 两个参数缺一不可：
+            # - -force_load 让归档里的目标文件真的被装进主二进制（dlsym 不产生链接期引用）；
+            # - -u _HongguoCoreXXX 把导出符号标记为“必须保留”，否则链接器的 dead-strip
+            #   会把没人引用的符号剥掉，运行时 dlsym 依然返回 nil（这个坑极难看出）。
+            # 远端构建的工具链目录里可能没有 .a（Windows 侧生成工程时还没有），
+            # 因此用 ZYNPG_HONGGUO_CORE=1 可以强制写入链接参数，由远程构建补库。
+            has_core = (root / 'Frameworks/HongguoCore.a').exists() or os.environ.get('ZYNPG_HONGGUO_CORE') == '1'
+            if has_core:
+                core_symbols = ' '.join(f'-Wl,-u,_{name}' for name in
+                                        ('HongguoCoreStart', 'HongguoCoreStop', 'HongguoCorePort', 'HongguoCoreHealth'))
+                settings['HEADER_SEARCH_PATHS'] = '$(SRCROOT)/Sources/CTDSCarKitCrypto/include $(SRCROOT)/Frameworks'
+                settings['OTHER_LDFLAGS'] = (f'-Wl,-force_load,$(SRCROOT)/Frameworks/HongguoCore.a '
+                                             f'{core_symbols} -lresolv')
         if scope == 'target':
             settings.update({
                 'SWIFT_OPTIMIZATION_LEVEL': '-O',

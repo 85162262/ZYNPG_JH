@@ -53,6 +53,7 @@ enum ZeehoButtonAction: String, CaseIterable, Codable, Sendable {
     case siri
     case hookSwitch
     case toggleUltraCluster
+    case openAppMarket
 
     var title: String {
         switch self {
@@ -68,6 +69,7 @@ enum ZeehoButtonAction: String, CaseIterable, Codable, Sendable {
         case .siri: "唤醒 Siri"
         case .hookSwitch: "接听 / 挂断电话"
         case .toggleUltraCluster: "切换融合地图仪表"
+        case .openAppMarket: "打开 / 关闭应用市场"
         }
     }
 
@@ -85,6 +87,7 @@ enum ZeehoButtonAction: String, CaseIterable, Codable, Sendable {
         case .siri: "Siri"
         case .hookSwitch: "通话"
         case .toggleUltraCluster: "融合屏"
+        case .openAppMarket: "应用市场"
         }
     }
 
@@ -102,15 +105,19 @@ enum ZeehoButtonAction: String, CaseIterable, Codable, Sendable {
         case .siri: .siri
         case .hookSwitch: .hookSwitch
         case .toggleUltraCluster: .toggleUltraCluster
+        case .openAppMarket: .openAppMarket
         }
     }
 }
 
 struct ZeehoKeyMapConfig: Equatable, Codable, Sendable {
     private static let storageKey = "zeehoKeyMapConfigV2"
+    private static let migratedKey = "zeehoKeyMapConfigV3"
     private static let legacyDoubleTapKey = "zeehoCustomLeftDoubleTapAction"
 
-    var customShort: ZeehoButtonAction = .home
+    /// 默认把 `*` 短按留给应用市场：极核把件只有上/下/SET/BACK，
+    /// 这是仪表上唯一能用按键打开的入口；默认给“主页”会让用户找不到市场。
+    var customShort: ZeehoButtonAction = .openAppMarket
     var customDouble: ZeehoButtonAction = .playPause
     var customLong: ZeehoButtonAction = .siri
     var upAction: ZeehoButtonAction = .knobPrevious
@@ -121,14 +128,23 @@ struct ZeehoKeyMapConfig: Equatable, Codable, Sendable {
     static let defaults = ZeehoKeyMapConfig()
 
     static func load(defaults: UserDefaults = .standard) -> ZeehoKeyMapConfig {
+        var config: ZeehoKeyMapConfig
         if let data = defaults.data(forKey: storageKey),
            let decoded = try? JSONDecoder().decode(ZeehoKeyMapConfig.self, from: data) {
-            return decoded
+            config = decoded
+        } else {
+            config = ZeehoKeyMapConfig.defaults
+            if let legacyRaw = defaults.object(forKey: legacyDoubleTapKey) as? Int,
+               let legacy = ZeehoCustomLeftDoubleTapAction(rawValue: legacyRaw) {
+                config.customDouble = legacy.buttonAction
+            }
         }
-        var config = ZeehoKeyMapConfig.defaults
-        if let legacyRaw = defaults.object(forKey: legacyDoubleTapKey) as? Int,
-           let legacy = ZeehoCustomLeftDoubleTapAction(rawValue: legacyRaw) {
-            config.customDouble = legacy.buttonAction
+        // V3 一次性升级：老配置里 `*` 短按是旧默认值“CarPlay 主页”，等于没有市场入口。
+        // 只把仍等于旧默认值的那一档改成“打开应用市场”，其它自定义键位保持不动。
+        if !defaults.bool(forKey: migratedKey) {
+            if config.customShort == .home { config.customShort = .openAppMarket }
+            defaults.set(true, forKey: migratedKey)
+            config.save(defaults: defaults)
         }
         return config
     }
@@ -438,6 +454,10 @@ final class ZeehoKeyTranslator: @unchecked Sendable {
         case 0x1060: .select
         case 0x1010, 0x1040, 0x1080: .home
         case 0x1020: .back
+        // 真机的 BACK / HOME 走 0x20 系统键帧；局域网模拟器把 0x0414 / 0x0412 当 PXC 按键发，
+        // 这里同样接住，否则模拟器上返回键毫无反应。
+        case 0x0414: keyMap.backAction.control
+        case 0x0412: .home
         case 0x1041: .next
         case 0x1042: .previous
         case 0x1043, 0x1047: .playPause

@@ -213,6 +213,9 @@ final class SettingsPageController: UITableViewController {
         onLeave?()
     }
     func reload() {
+        // 还没加载过的页面（例如刚 push 出来的）交给 viewWillAppear 去 build，
+        // 在这里 reloadData 会和导航动画叠在一起，偶发卡死。
+        guard isViewLoaded else { return }
         // Reparenting shared fields mid-edit interrupts the cursor and marked text (e.g. Pinyin).
         guard !containsEditingField(tableView) else { reloadPending = true; return }
         reloadPending = false

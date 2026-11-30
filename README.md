@@ -2,6 +2,8 @@
 
 在 iPhone 上把 CarPlay 画面投到**极核（ZEEHO）6.2 寸仪表**的原生 iOS 工程：本机创建虚拟 MFi 配件端点启动 CarPlay 会话，解密接收 H.264 画面，重新编码为 `1024×600` 后按极核私有 PXC 协议推流，并把把件按键、车况遥测一并回注。
 
+仪表侧还内建了一层**应用市场**：进入后整屏由 App 自绘，用把件四个键操作，可刷红果短剧、用 WorkBuddy 网页版、玩小游戏、看天气，退出后无缝回落到 CarPlay / 融合仪表。
+
 > 非官方项目，未获 Apple MFi 认证，使用了 iOS 私有接口，仅用于个人研究。详见文末免责声明。
 
 <p align="center">
@@ -22,6 +24,10 @@
 | 后台保活 | 静音音频循环 + 1 秒看门狗 + 音频中断桥，锁屏 / 切后台不断流（需在系统设置中允许锁屏 CarPlay） |
 | 自动启动 | 绑定车机蓝牙（BLE 或经典蓝牙）后自动唤醒并开始投屏；支持 `zynpgjh://start`、`zynpgjh://stop` |
 | Wi-Fi 绑定 | 扫仪表二维码一键写入热点、多预设管理、系统级热点加入（`NEHotspotConfiguration`） |
+| 应用市场 | `AppScreenHost` 把「应用」做成可切换前台层，整屏由 App 绘制投到仪表；把件上下线性移动、`SET` 确认、`BACK` 逐级返回，`*` 键可设为开合市场 |
+| 红果短剧 | 移植 `hongguo-tv` 的 Go 核心作为进程内静态库（`Frameworks/HongguoCore.a`，走 `127.0.0.1` 本地 HTTP）：榜单、片库、搜索、详情、扫码登录；播放帧由 `AVPlayerItemVideoOutput` 直接取，不截图不转码 |
+| WorkBuddy | `WKWebView` 加载 WorkBuddy 网页版，`takeSnapshot` 约 8fps 投到仪表；原生键位翻译成网页事件，登录态持久化；手机端可键盘 / 语音输入（仪表没有麦克风与键盘） |
+| 小游戏与天气 | 仪表上可直接玩的贪吃蛇 / 方块类小游戏，以及 `open-meteo` 的城市天气与空气质量页，同样只用把件四个键 |
 
 ## 工作原理
 
@@ -41,6 +47,18 @@ flowchart TB
 2. **接收**：`NativeReceiver` 用 `NWListener` 裸监听 RTSP（刻意不带 Bonjour，规避 mDNSResponder 空闲 IPC 失败），自行处理 `OPTIONS` / `SETUP` / `RECORD` / `TEARDOWN`、`pair-setup`、`pair-verify`、`auth-setup`、`/info`、`/command`。
 3. **媒体**：`CarPlayMediaSession` 管事件通道、视频流 110、副屏流 111（`altScreen` 特性协商成功才启用，需在设置中开启），事件通道承载 `hidSendReport`、`forceKeyFrame`、`showUI`、`changeModes`、`setNightMode`、`requestSiri`。
 4. **推流**：`ZeehoConnection` 先在本机监听 `10922` / `10711` / `10710`，再主动连仪表 `10930` 发 `0x70000010`，由仪表反向回连三路。视频通道以仪表下发的 `0x72` 空载荷作为「拉一帧」节拍——**由仪表逐帧索取，App 不主动推**。
+
+应用层插在「推流」这一格前面：`AppScreenHost` 处于前台时，`ZeehoOutput.buildFrame` 优先用应用帧（`AppScreenRenderer` 在 `1024×600` 上自绘，或 WorkBuddy 的网页快照），拿不到才回落到 CarPlay 画面。按键同理，应用前台时由 `AppScreenHost` 消费，不再注入 CarPlay。
+
+```mermaid
+flowchart LR
+    A["把件按键"] --> B["AppScreenHost<br/>前台层状态机"]
+    B --> C["AppScreenRenderer<br/>自绘 1024×600"]
+    D["HongguoPlayer / WorkBuddyWeb"] --> C
+    C --> E["ZeehoOutput.buildFrame<br/>应用帧优先"]
+    F["CarPlay 画面"] -.-> E
+    E --> G["仪表"]
+```
 
 ## 极核协议与端口
 
@@ -82,11 +100,22 @@ App/                          iOS App（Swift + 1 个 ObjC 桥）
 ├── VehicleBluetoothAutoStart.swift 车机蓝牙自动唤醒
 ├── WiFiPresetStore.swift / WiFiQRScannerViewController.swift  Wi-Fi 绑定
 ├── ReceiverViewController.swift     主界面与连接流程
+├── AppScreenHost.swift       应用市场前台层：页面状态机、把件按键、帧缓存
+├── AppScreenRenderer.swift   应用层 1024×600 自绘（市场 / 片库 / 详情 / 播放 / 游戏 / 天气）
+├── AppMarket.swift           市场卡片目录与封面缓存
+├── HongguoCoreBridge.swift   红果 Go 核心的 dlsym 解析与启停（缺库时降级）
+├── HongguoAPI.swift / HongguoPlayer.swift  本地 HTTP 接口与取帧播放
+├── WorkBuddyWeb.swift / WorkBuddyWebController.swift  网页版封装与手机端窗口
+├── WorkBuddyHost.swift / WorkBuddyVoice.swift / WorkBuddyCommands.swift / WorkBuddyAccount.swift  指令分发、语音、账号
+├── AppMiniGames.swift / AppWeather.swift    小游戏引擎与天气服务
+├── LANSimulator.swift        局域网投屏模拟器入口（把推流目标指向 PC 调试工具）
 └── SettingsUI.swift / HandlebarKeyConfigViewController.swift  设置页
 Sources/TDSCarKitCore/        iAP2、OPACK、MFiSAP、Pairing、RTSP、ScreenStream、CF 车况协议
 Sources/CTDSCarKitCrypto/     AES-CTR C 桥接
 Tests/TDSCarKitCoreTests/     协议单元测试
 Tools/generate_project.py     无依赖生成 .xcodeproj
+Tools/build_hongguo_core.sh   在 macOS 上编译红果 Go 核心（产物不入库）
+App/Resources/                开机动画素材
 docs/                         README 截图
 ```
 
@@ -103,7 +132,17 @@ docs/                         README 截图
 python Tools/generate_project.py
 ```
 
-5. 单元测试：`swift test`（`TDSCarKitCore` 与算法层不依赖 UIKit）。
+5. **（可选）编入红果短剧核心**。应用市场里的红果由 `hongguo-tv` 的 Go 核心驱动，核心以 C 静态库形式跑在 App 进程内，通过 `127.0.0.1` 本地 HTTP 提供列表、详情、扫码登录与播放解析。**仓库不提供这个库**（约 46 MB，且属第三方客户端协议的移植），缺库时市场右上角显示「红果核心未安装」，投屏与仪表功能不受影响。
+
+```bash
+# 需要 macOS + Xcode 命令行工具 + Go 1.25+，产物落到 Frameworks/
+HONGGUO_REPO=~/hongguo-tv Tools/build_hongguo_core.sh
+python Tools/generate_project.py     # 检测到 Frameworks/HongguoCore.a 才写入链接参数
+```
+
+生成的 `OTHER_LDFLAGS` 里 `-Wl,-force_load` 与 `-Wl,-u,_HongguoCoreStart` 缺一不可：`dlsym` 不产生链接期引用，不加 `-force_load` 归档里的目标文件根本不会进主二进制；不加 `-u` 则符号会被 dead-strip 剥掉，运行时仍然返回 nil。`Frameworks/HongguoCore.a` 已被 `.gitignore` 忽略，不会误提交。
+
+6. 单元测试：`swift test`（`TDSCarKitCore` 与算法层不依赖 UIKit）。
 
 ## 使用
 
@@ -112,6 +151,7 @@ python Tools/generate_project.py
 3. 首次使用需在系统「设置 → 通用 → CarPlay → ZYNPG_JH」中允许「锁定时允许 CarPlay」，否则锁屏会断流。
 4. 想在仪表上看真实地图，设置里开启副屏（`altScreen` / type 111），主界面切到「融合地图仪表」。
 5. 如需上车自动启动，在设置里绑定车机蓝牙设备。
+6. 按 `*` 键（可在「把件按键」里改成开合市场）进入应用市场：上下键是唯一的移动键，`SET` 进入 / 播放暂停，`BACK` 逐级返回，市场首页再按一次回仪表。红果首次播放会自动在仪表上弹二维码，用手机红果 App 扫码即可；WorkBuddy 页里 `SET` 是开始 / 停止说话，键盘与语音输入都在手机端完成。
 
 ## 已知限制
 
@@ -120,16 +160,22 @@ python Tools/generate_project.py
 - CarPlay 音频不经本 App（`audioEnabled` 固定关闭），声音走手机 / 头盔耳机 / 车机蓝牙；App 只负责把音频输出优先级和当前路由画到仪表上。
 - 融合地图仪表依赖 iPhone 侧协商出副屏 111，部分 iOS 版本或导航 App 不提供。
 - Wi-Fi OTA 固件升级仅保留协议骨架，`ZeehoWiFiOTAFeatureGate.isEnabled` 固定为 `false`，不会发起真实刷写。
+- 红果短剧的播放受上游接口限制：列表、详情、登录可用，但匿名身份请求 `/api/v1/play/info` 会拿到上游风控的空包，因此点播放会提示「播放准备失败」。这不是 iOS 侧或移植造成的。
+- 应用市场依赖红果核心静态库，仓库不提供该库；也没有它时的降级路径能编译通过，但市场里只有 WorkBuddy、小游戏、天气可用。
+- WorkBuddy 页是网页版封装，需要手机联网；仪表侧只是画面镜像与按键转发，登录态保存在本机 `WKWebsiteDataStore`。
+- 市场里的红果相关内容与播放能力仅作技术研究，内容版权归原权利人，本项目不分发任何视频内容。
 
 ## 隐私与脱敏
 
-本仓库为对外发布版本，已移除：
+本仓库为对外发布版本，相对完整工作副本已移除：
 
-- `App/authentication/` 与 `App/BundledIdentity/` 中的 MFi 证书与私钥；
-- 开发者 Team ID 与内部 Bundle ID；
-- 个人部署脚本（远端构建、SideStore 服务）、构建产物（`build/*.ipa`）、本地日志与缓存。
+- `App/authentication/`、`App/BundledIdentity/`、`IdentityImport/` 下的 MFi 证书材料（`certificate.p7b`、`identity.pk8`、`private.x963` 等），仓库内不含任何私钥；
+- 开发者 Team ID（`DEVELOPMENT_TEAM` 置空）与内部 Bundle ID（改为 `local.zynpg.jh`），含 `Info.plist` 里的 URL Type 名称；
+- 红果核心静态库 `Frameworks/HongguoCore.a` 与头文件（约 46 MB，本地产物，`.gitignore` 已忽略）；
+- 个人部署脚本（远端构建、SideStore 服务、部署 GUI 等）、构建产物（`build/*.ipa`）、本地日志与缓存；
+- 内网与个人环境信息：调试用的机器地址、局域网网段、开发者本机路径。
 
-仓库内不含任何令牌、证书、内网地址或个人账号信息。`192.168.0.1` 为极核仪表出厂默认网关，属产品公开信息。
+仓库内不含任何令牌、账号密码、证书或内网地址。`192.168.0.1` 为极核仪表出厂默认网关，`127.0.0.1` 为红果核心的进程内回环地址，均属产品公开信息。
 
 ## 许可
 
@@ -143,3 +189,5 @@ python Tools/generate_project.py
 ## 免责声明
 
 本项目与春风动力 / 极核（ZEEHO）、Apple 均无关联，未获其授权或认证。使用私有 API 与未认证的配件身份可能违反相关服务条款，仅限个人学习与研究，请勿用于商业分发，也不要将实验性投屏作为行车时的唯一仪表依赖。因使用本项目造成的设备损坏、账号风险或交通事故，作者不承担责任。
+
+应用市场里的红果短剧、WorkBuddy 分别是第三方内容平台与第三方服务：本项目只做显示端移植与网页封装，不提供、缓存或分发任何视频内容，相关商标、内容与服务版权归各自权利人。是否可以用自己的账号访问这些服务，取决于你与服务方的协议。

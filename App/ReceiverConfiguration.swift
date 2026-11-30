@@ -18,6 +18,9 @@ struct ReceiverConfiguration {
     var audioEnabled = false
     var rightHandDrive = false
     let deviceID: String
+    /// 调试用：手机与 PC 已在同一局域网，不需要把极核热点名/密码交给 iOS，
+    /// 会话请求里省略无线网络组，避免空 SSID 触发「数据格式错误」。
+    var skipsWiFiJoin = false
     var zeehoAddress: String? = "192.168.0.1"
     var zeehoPhoneInfo: ZeehoPhoneInfo?
     var zeehoKeyControlEnabled = true

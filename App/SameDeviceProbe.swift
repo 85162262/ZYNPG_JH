@@ -99,9 +99,15 @@ final class SameDeviceProbe: @unchecked Sendable {
     }
 
     private func requestSession(_ configuration: ReceiverConfiguration) throws {
-        let wifi = try AccessoryMessages.WiFi(ssid: configuration.ssid, password: configuration.password, channel: configuration.wifiChannel)
+        let wifi: AccessoryMessages.WiFi? = configuration.skipsWiFiJoin
+            ? nil
+            : try AccessoryMessages.WiFi(ssid: configuration.ssid, password: configuration.password,
+                                         channel: configuration.wifiChannel)
         try send(AccessoryMessages.startSession(address: configuration.address, port: configuration.port,
             deviceID: configuration.deviceID, wifi: wifi))
+        if wifi == nil {
+            log("模拟器模式：会话请求不带 Wi-Fi 组，直接让 iOS 连当前局域网地址 \(configuration.address):\(configuration.port)")
+        }
     }
 
     private func log(_ message: String) { DispatchQueue.main.async { [weak self] in self?.onLog?(message) } }
@@ -184,6 +190,9 @@ final class SameDeviceProbe: @unchecked Sendable {
         case 0x1d03:
             let rejected = message.parameters.map { String(format: "%04X:%@", $0.id, $0.value.prefix(32).map { String(format: "%02X", $0) }.joined()) }.joined(separator: ",")
             finish("iOS 拒绝了配件识别（0x1D03）：\(rejected)")
+        case 0x4302:
+            let detail = message.parameters.map { String(format: "%04X:%@", $0.id, $0.value.prefix(32).map { String(format: "%02X", $0) }.joined()) }.joined(separator: ",")
+            finish("iOS 拒绝了 CarPlay 会话请求（0x4302）：\(detail)")
         case 0x4300:
             guard authenticated, identified else { throw ProtocolError.malformed("认证或识别完成前收到 CarPlay 可用通知") }
             for group in message.parameters {

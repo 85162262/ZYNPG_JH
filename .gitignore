@@ -37,3 +37,7 @@ __pycache__/
 # Local analysis artifacts
 analysis/
 reference/
+
+# 红果 Go 核心静态库（由 Tools/build_hongguo_core.sh 本地产出，不入库）
+Frameworks/HongguoCore.a
+Frameworks/HongguoCore*.h
