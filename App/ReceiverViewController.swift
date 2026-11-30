@@ -897,13 +897,13 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             self.refreshConnectionSteps()
         }
 
-        if animated {
-            UIView.animate(withDuration: 0.25, delay: 0, options: [.beginFromCurrentState, .curveEaseInOut]) {
-                updates()
-                self.view.layoutIfNeeded()
-            }
-        } else {
+        // UIStackView 的 arrangedSubviews（quickActions / controlCard）在动画块里
+        // 切换 isHidden 会产生半透明残影；投屏时这个函数被 probe/telemetry 回调
+        // 高频触发，.beginFromCurrentState 让动画反复重启，隐藏的快捷按钮就叠在
+        // 「停止投屏」下面。结构性显隐必须立即生效、不参与动画。
+        UIView.performWithoutAnimation {
             updates()
+            self.view.layoutIfNeeded()
         }
     }
 

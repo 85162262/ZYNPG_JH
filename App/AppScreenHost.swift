@@ -21,6 +21,8 @@ final class AppScreenHost {
     private var ticker: Timer?
     private var qrTask: Task<Void, Never>?
     private var qrID: String?
+    /// 二维码异常日志去重：轮询每 2 秒一次，同一个问题只记一条。
+    private var qrLastIssueKey = ""
     private var statusWork: DispatchWorkItem?
     private var webStatusToken: UUID?
 
@@ -1621,6 +1623,7 @@ final class AppScreenHost {
         qrTask?.cancel()
         qrTask = nil
         qrID = nil
+        qrLastIssueKey = ""
         didCompleteLogin = true
         // 登录前拉到的可能是限流/通用内容，登录后全部按新身份重取。
         api.clearCache()
@@ -1853,9 +1856,12 @@ final class AppScreenHost {
                     self.pollQR()
                 }
             } catch {
+                let detail = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
                 DispatchQueue.main.async {
                     guard self.isActive else { return }
-                    self.showStatus("二维码获取失败：\((error as? LocalizedError)?.errorDescription ?? "未知错误")")
+                    // 仪表上只有一条短暂状态条，日志要留下完整原因与核心状态，否则事后无法追溯。
+                    self.onLog?("红果：二维码获取失败（核心 \(self.bridge.state.detail)）：\(detail)")
+                    self.showStatus("二维码获取失败：\(detail)", log: false)
                 }
             }
         }
@@ -1873,6 +1879,7 @@ final class AppScreenHost {
     private func applyQR(_ account: HongguoAccount) {
         guard let qr = account.qrLogin else {
             state.qrState = nil
+            logQRIssue("no-qrlogin", "红果：二维码响应里没有 qrLogin（已登录=\(account.loggedIn)）")
             return
         }
         qrID = qr.id
@@ -1880,8 +1887,19 @@ final class AppScreenHost {
         if let image = qr.qrImage {
             state.qrImage = image
             state.status = ""
+            qrLastIssueKey = ""
+        } else if !qr.state.isEmpty {
+            // 二维码数据里带错误/过期状态时，光看仪表提示猜不出原因，记进日志。
+            logQRIssue("image-\(qr.id)",
+                       "红果：二维码图片不可用（state=\(qr.state)，error=\(qr.error ?? "无")，data=\(qr.image?.prefix(20) ?? "空")）")
         }
         render()
+    }
+
+    private func logQRIssue(_ key: String, _ message: String) {
+        guard key != qrLastIssueKey else { return }
+        qrLastIssueKey = key
+        onLog?(message)
     }
 
     private func pollQR() {
@@ -1914,6 +1932,7 @@ final class AppScreenHost {
             Task { await api.cancelQRLogin(id: qrID) }
         }
         qrID = nil
+        qrLastIssueKey = ""
         // 用户按 BACK 跳过登录：排队动作一并丢弃，别在下次登录时突然自己播起来。
         pendingAfterLogin = nil
         state.qrImage = nil
@@ -1938,6 +1957,7 @@ final class AppScreenHost {
                 DispatchQueue.main.async { completion(nil) }
             } catch {
                 let message = (error as? LocalizedError)?.errorDescription ?? "验证码发送失败"
+                self.onLog?("红果：短信验证码发送失败：\(message)")
                 DispatchQueue.main.async { completion(message) }
             }
         }
@@ -1961,6 +1981,7 @@ final class AppScreenHost {
                 }
             } catch {
                 let message = (error as? LocalizedError)?.errorDescription ?? "登录失败"
+                self.onLog?("红果：手机号登录失败：\(message)")
                 DispatchQueue.main.async { completion(message) }
             }
         }
@@ -2053,11 +2074,23 @@ final class AppScreenHost {
         }
     }
 
-    private func showStatus(_ text: String) {
+    /// 状态提示按当前页面归类：红果页里的二维码失败等提示必须进「红果」日志，
+    /// 不能一律写成「应用市场」，否则在设置页按红果过滤时看不到。
+    private var statusLogPrefix: String {
+        switch state.page {
+        case .hongguo, .detail, .player: return "红果"
+        case .workbuddy: return "WorkBuddy"
+        case .games: return "小游戏"
+        case .weather: return "天气"
+        case .market: return "应用市场"
+        }
+    }
+
+    private func showStatus(_ text: String, log: Bool = true) {
         state.status = text
         render()
         scheduleStatusClear()
-        onLog?("应用市场：\(text)")
+        if log { onLog?("\(statusLogPrefix)：\(text)") }
     }
 
     private func scheduleStatusClear() {

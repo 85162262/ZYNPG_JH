@@ -21,6 +21,10 @@ final class HongguoPlayer {
     private(set) var isActuallyPlaying = false
     /// 已经解出过至少一帧。历史记录以它为准：真正看到画面才算“看过”。
     private(set) var hasDeliveredFrames = false
+    /// 最近一帧解码画面。渲染 tick（30fps）与视频帧率不同步时，
+    /// `hasNewPixelBuffer` 会有大量空档；空档时回退到这一帧，避免画面
+    /// 被「等待画面」覆盖造成闪烁。
+    private var lastFrame: CVPixelBuffer?
 
     var onEnded: (() -> Void)?
     var onFailed: ((String) -> Void)?
@@ -126,18 +130,28 @@ final class HongguoPlayer {
         player.pause()
         isPlaying = false
         isActuallyPlaying = false
+        // 切集 / 退出时清掉旧画面，否则新片源首帧到达前会闪一下上一集。
+        lastFrame = nil
         item?.remove(output)
         player.replaceCurrentItem(with: nil)
         item = nil
     }
 
-    /// 当前显示时刻的帧；没有新帧时返回 nil，调用方回退到上一次缓存的画面。
+    /// 当前显示时刻的帧。
+    ///
+    /// 渲染 tick 是固定 30fps，而视频帧率可能是 24/25/30fps 且有缓冲空档，
+    /// `hasNewPixelBuffer` 为 false 是常态。以前这种情况返回 nil，渲染器就画
+    /// 「等待画面」把正常画面盖掉，看起来就是一闪一闪。现在没有新帧时回退到
+    /// 最后一帧，画面只会定格、不会闪回提示页。
     func copyFrame() -> CVPixelBuffer? {
         guard item != nil else { return nil }
         let time = output.itemTime(forHostTime: CACurrentMediaTime())
-        guard output.hasNewPixelBuffer(forItemTime: time) else { return nil }
-        guard let buffer = output.copyPixelBuffer(forItemTime: time, itemTimeForDisplay: nil) else { return nil }
-        hasDeliveredFrames = true
-        return buffer
+        if output.hasNewPixelBuffer(forItemTime: time),
+           let buffer = output.copyPixelBuffer(forItemTime: time, itemTimeForDisplay: nil) {
+            lastFrame = buffer
+            hasDeliveredFrames = true
+            return buffer
+        }
+        return lastFrame
     }
 }
