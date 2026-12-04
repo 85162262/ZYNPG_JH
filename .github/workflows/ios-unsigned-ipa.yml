@@ -18,8 +18,8 @@ concurrency:
 
 jobs:
   build:
-    name: Build unsigned .ipa (Xcode 16.4)
-    runs-on: macos-15
+    name: Build unsigned .ipa (Xcode 16.4 / intel)
+    runs-on: macos-15-intel
     timeout-minutes: 60
     steps:
       - name: Checkout
@@ -32,11 +32,17 @@ jobs:
           ls -d /Applications/Xcode*.app 2>/dev/null || true
           if [ -d /Applications/Xcode_16.4.app ]; then
             sudo xcode-select -s /Applications/Xcode_16.4.app
+            echo "::notice::使用 Xcode 16.4"
           else
-            echo "镜像未预装 Xcode_16.4.app，保持默认："
-            xcodebuild -version
-            echo "::error::当前镜像没有 Xcode 16.4，请改用 macos-15 镜像或调整版本号"
-            exit 1
+            NEWEST_16="$(ls -d /Applications/Xcode_16*.app 2>/dev/null | sort -V | tail -n1 || true)"
+            if [ -n "$NEWEST_16" ]; then
+              sudo xcode-select -s "$NEWEST_16"
+              echo "::warning::镜像没有 Xcode 16.4，改用 $NEWEST_16"
+            else
+              xcodebuild -version
+              echo "::error::镜像里找不到 Xcode 16.x"
+              exit 1
+            fi
           fi
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-version
