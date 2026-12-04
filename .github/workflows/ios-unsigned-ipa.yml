@@ -18,9 +18,13 @@ concurrency:
 
 jobs:
   build:
-    name: Build unsigned .ipa
-    runs-on: macos-15
+    name: Build unsigned .ipa (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-26]
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -74,13 +78,14 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: xcodebuild-log
+          name: xcodebuild-log-${{ matrix.os }}
           path: xcodebuild.log
           retention-days: 7
 
       - name: Upload ipa
         uses: actions/upload-artifact@v4
         with:
-          name: ZYNPG_JH-unsigned-ipa
+          name: ZYNPG_JH-unsigned-ipa-${{ matrix.os }}
           path: out/ZYNPG_JH-unsigned.ipa
           retention-days: 30
+
