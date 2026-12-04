@@ -24,7 +24,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-14, macos-15, macos-26]
+        os: [macos-15, macos-26]
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -88,5 +88,6 @@ jobs:
           name: ZYNPG_JH-unsigned-ipa-${{ matrix.os }}
           path: out/ZYNPG_JH-unsigned.ipa
           retention-days: 30
+
 
 
