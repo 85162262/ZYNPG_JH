@@ -38,7 +38,7 @@ bash Tools/build_unsigned_ipa.sh Release
 
 ### 1.2 没有 Mac：用本仓库附带的 GitHub Actions 流水线（推荐）
 
-`.github/workflows/ios-unsigned-ipa.yml` 固定在 `macos-15` 镜像 + **Xcode 16.4**（`xcode-select -s /Applications/Xcode_16.4.app`）上编译 `arm64` 真机包，打包成未签名 `.ipa` 作为 artifact 上传。
+`.github/workflows/ios-unsigned-ipa.yml` 固定在 `macos-15-intel` 镜像（Intel 机器，排队几乎不用等；arm64 的 `macos-15` 在免费额度下经常排不到，15 分钟会被自动取消）+ **Xcode 16.4**（`xcode-select -s /Applications/Xcode_16.4.app`）上编译 `arm64` 真机包，打包成未签名 `.ipa` 作为 artifact 上传。
 
 ```bash
 # 触发（在仓库目录内）
@@ -140,4 +140,5 @@ App 支持三种导入方式，任选其一，导入后写入 Keychain，重启�
 在 PC 侧跑配套的 `Soft_Tool` 并勾选"极核投屏模拟器"（端口 `10930`）。
 这样能完整验证 1024×600 编码、帧率、按键回传、应用市场绘制，唯独不经过 CarPlay ——
 适合先把 App 跑起来、确认 UI 与推流链路正常，再去解决证书。
+
 
