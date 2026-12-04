@@ -18,22 +18,33 @@ concurrency:
 
 jobs:
   build:
-    name: Build unsigned .ipa (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-15, macos-26]
+    name: Build unsigned .ipa (Xcode 16.4)
+    runs-on: macos-15
+    timeout-minutes: 60
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Select Xcode 16.4
+        run: |
+          set -e
+          echo "镜像内可用 Xcode："
+          ls -d /Applications/Xcode*.app 2>/dev/null || true
+          if [ -d /Applications/Xcode_16.4.app ]; then
+            sudo xcode-select -s /Applications/Xcode_16.4.app
+          else
+            echo "镜像未预装 Xcode_16.4.app，保持默认："
+            xcodebuild -version
+            echo "::error::当前镜像没有 Xcode 16.4，请改用 macos-15 镜像或调整版本号"
+            exit 1
+          fi
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+
       - name: Toolchain
         run: |
           xcodebuild -version
-          xcrun --sdk iphoneos --show-sdk-version
-          echo "---"
+          xcodebuild -showsdks | grep -i iphoneos || true
           /usr/bin/python3 --version
 
       - name: Regenerate Xcode project
@@ -78,16 +89,17 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: xcodebuild-log-${{ matrix.os }}
+          name: xcodebuild-log
           path: xcodebuild.log
           retention-days: 7
 
       - name: Upload ipa
         uses: actions/upload-artifact@v4
         with:
-          name: ZYNPG_JH-unsigned-ipa-${{ matrix.os }}
+          name: ZYNPG_JH-unsigned-ipa
           path: out/ZYNPG_JH-unsigned.ipa
           retention-days: 30
+
 
 
 
