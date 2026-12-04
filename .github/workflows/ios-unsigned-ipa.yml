@@ -1,0 +1,86 @@
+name: ios-unsigned-ipa
+
+on:
+  workflow_dispatch:
+    inputs:
+      configuration:
+        description: "构建配置"
+        required: false
+        default: "Release"
+        type: choice
+        options: [Release, Debug]
+  push:
+    branches: [ios16]
+
+concurrency:
+  group: ios-unsigned-ipa-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build unsigned .ipa
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Toolchain
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          echo "---"
+          /usr/bin/python3 --version
+
+      - name: Regenerate Xcode project
+        run: |
+          /usr/bin/python3 Tools/generate_project.py
+          grep -o 'IPHONEOS_DEPLOYMENT_TARGET = "[0-9.]*"' ZYNPG_JH.xcodeproj/project.pbxproj | sort -u
+
+      - name: Build (no code signing)
+        shell: bash
+        run: |
+          set -o pipefail
+          CFG="${{ github.event.inputs.configuration || 'Release' }}"
+          xcodebuild \
+            -project ZYNPG_JH.xcodeproj \
+            -scheme ZYNPG_JH \
+            -configuration "$CFG" \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGN_ENTITLEMENTS="" \
+            DEVELOPMENT_TEAM="" \
+            ONLY_ACTIVE_ARCH=NO \
+            ARCHS=arm64 \
+            build 2>&1 | tee xcodebuild.log
+
+      - name: Package .ipa
+        run: |
+          APP="build/Build/Products/${{ github.event.inputs.configuration || 'Release' }}-iphoneos/ZYNPG_JH.app"
+          test -d "$APP" || { echo "app not found: $APP"; ls -R build/Build/Products | head -50; exit 1; }
+          rm -rf Payload out && mkdir -p Payload out
+          cp -R "$APP" Payload/
+          /usr/libexec/PlistBuddy -c 'Print :MinimumOSVersion' Payload/ZYNPG_JH.app/Info.plist || true
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' Payload/ZYNPG_JH.app/Info.plist || true
+          zip -qry "out/ZYNPG_JH-unsigned.ipa" Payload
+          ls -lh out/
+          du -sh Payload/ZYNPG_JH.app
+
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: xcodebuild-log
+          path: xcodebuild.log
+          retention-days: 7
+
+      - name: Upload ipa
+        uses: actions/upload-artifact@v4
+        with:
+          name: ZYNPG_JH-unsigned-ipa
+          path: out/ZYNPG_JH-unsigned.ipa
+          retention-days: 30
