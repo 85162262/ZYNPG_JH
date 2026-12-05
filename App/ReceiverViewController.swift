@@ -2472,7 +2472,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     }
 
     @objc private func altScreenSwitchChanged() {
-        UserDefaults.standard.set(altScreenSwitch.isOn, forKey: "carPlayAltScreenEnabled")
+        UserDefaults.standard.set(altScreenSwitch.isOn, forKey: "carPlayAltScreenEnabled_v2")
         ultraProbeReport.altScreenEnabled = altScreenSwitch.isOn
         if running {
             log("已\(altScreenSwitch.isOn ? "开启" : "关闭")苹果副屏地图流（将在下次启动投屏时生效）")
@@ -2719,7 +2719,7 @@ extension ReceiverViewController {
         showAllAutoWakeBleSwitch.isOn = false
         showAllAutoWakeBleSwitch.addTarget(self, action: #selector(showAllAutoWakeBleSwitchChanged), for: .valueChanged)
 
-        let altDefault = defaults.object(forKey: "carPlayAltScreenEnabled") as? Bool ?? true
+        let altDefault = defaults.object(forKey: "carPlayAltScreenEnabled_v2") as? Bool ?? false
         altScreenSwitch.isOn = altDefault
         ultraProbeReport.altScreenEnabled = altDefault
         altScreenSwitch.addTarget(self, action: #selector(altScreenSwitchChanged), for: .valueChanged)

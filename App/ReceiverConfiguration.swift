@@ -27,7 +27,9 @@ struct ReceiverConfiguration {
     var zeehoCustomLeftDoubleTapAction: ZeehoCustomLeftDoubleTapAction = .playPause
     var zeehoKeyMap = ZeehoKeyMapConfig.load()
     var ultraDisplayMode: UltraDisplayMode = .overlayBar
-    var altScreenEnabled = true
+    /// 声明 altScreen 后 iPhone 会把画面改走副屏 111，主屏 110 不再建流，
+    /// 极核仪表等不到帧会在约 11 秒后关掉媒体控制会话。默认关闭，只走 110。
+    var altScreenEnabled = false
     /// Physical width declared to the iPhone; larger values fit more (smaller) icons per page.
     var widthPhysicalMM = CarPlayInfo.defaultWidthPhysicalMM
     /// Square PNG (≤ 192 px) for the car button on the CarPlay home screen; nil hides it.

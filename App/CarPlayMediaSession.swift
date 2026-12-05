@@ -139,6 +139,10 @@ final class CarPlayMediaSession {
                     throw ProtocolError.malformed("不支持的媒体流类型 \(type)")
                 }
             }
+            if !replies.contains(where: { ($0["type"] as? Int) == 110 }) {
+                onLog?("警告：iPhone 本次没有请求主屏流 110，极核仪表拿不到画面。"
+                    + "常见原因是会话声明了 altScreen（副屏），请关闭副屏开关后重连。")
+            }
             response["streams"] = replies
         } else {
             guard eventListener == nil else { throw ProtocolError.malformed("重复的初始 SETUP") }
