@@ -50,7 +50,9 @@ enum CarPlayInfo {
         let resource: [String: Any] = ["resourceID": 1, "transferType": 1, "transferPriority": 100,
             "takeConstraint": 100, "borrowConstraint": 100, "unborrowConstraint": 100]
         var resources = [resource]
-        if config.audioEnabled { var audio = resource; audio["resourceID"] = 2; resources.append(audio) }
+        // 音频 resource 必须常量保留：极核模式即便不播放声音，能力表里没有它，
+        // iOS 16 会停在控制会话，永不发起视频流 SETUP（与阿龙工程同因）。
+        var audioResource = resource; audioResource["resourceID"] = 2; resources.append(audioResource)
         let modes: [String: Any] = ["resources": resources, "appStates": [
             ["appStateID": 2, "state": false], ["appStateID": 1, "speechMode": -1], ["appStateID": 3, "state": false]]]
         let hidDevices = [
@@ -97,7 +99,7 @@ enum CarPlayInfo {
             displays.append(altDisplay)
             extendedFeatures.append("altScreen")
         }
-        var info: [String: Any] = ["sourceVersion": "509.11", "features": NSNumber(value: features(audio: config.audioEnabled)), "statusFlags": 4,
+        var info: [String: Any] = ["sourceVersion": "509.11", "features": NSNumber(value: features(audio: true)), "statusFlags": 4,
             "model": "ZYNPG_JH1,1", "manufacturer": "ZYNPG_JH", "deviceID": config.deviceID,
             "bluetoothIDs": [config.deviceID], "name": config.name, "rightHandDrive": config.rightHandDrive,
             "keepAliveLowPower": false, "keepAliveSendStatsAsBody": false, "modes": modes,
@@ -111,6 +113,42 @@ enum CarPlayInfo {
             info["oemIconLabel"] = config.oemIconLabel
             info["oemIcons"] = [["imageData": icon, "widthPixels": size, "heightPixels": size, "prerendered": true] as [String: Any]]
         }
+        // 极核能力表：不声明 media 时也要保留 compatibility/default/alert/telephony/
+        // speechRecognition，否则 iOS 16 只建立控制会话，永远不发起视频流 SETUP。
+        let audioTypes: [(Int, String)]
+        let audioProfiles: [(Int, String, Int, Int)]
+        if config.audioEnabled {
+            audioTypes = [(100,"compatibility"),(101,"compatibility"),(100,"default"),
+                (100,"media"),(100,"alert"),(100,"telephony"),(100,"speechRecognition"),(101,"default")]
+            audioProfiles = [
+                (100, "compatibility", 0x8854, 0x54),
+                (101, "compatibility", 0x8800, 0),
+                (100, "default", 0x30000050, 0x30000050),
+                (100, "media", 0x8800, 0),
+                (100, "alert", 0x40008800, 0),
+                (100, "telephony", 0x70000150, 0x70000150),
+                (100, "speechRecognition", 0x20000040, 0x20000040),
+                (101, "default", 0x40008800, 0),
+                (102, "media", 0xc00000, 0)]
+        } else {
+            audioTypes = [(100,"compatibility"),(101,"compatibility"),(100,"default"),
+                (100,"alert"),(100,"telephony"),(100,"speechRecognition"),(101,"default")]
+            audioProfiles = [
+                (100, "compatibility", 0x8854, 0x54),
+                (101, "compatibility", 0x8800, 0),
+                (100, "default", 0x30000050, 0x30000050),
+                (100, "alert", 0x40008800, 0),
+                (100, "telephony", 0x70000150, 0x70000150),
+                (100, "speechRecognition", 0x20000040, 0x20000040),
+                (101, "default", 0x40008800, 0)]
+        }
+        info["audioFormats"] = audioProfiles.map { type, audioType, output, input -> [String: Any] in
+            var entry: [String: Any] = ["type": type, "audioType": audioType, "audioOutputFormats": output]
+            if input != 0 { entry["audioInputFormats"] = input }
+            return entry
+        }
+        info["audioLatencies"] = (audioTypes + [(102,"media"),(102,"default")]).map { ["type": $0.0, "audioType": $0.1, "inputLatencyMicros": 0, "outputLatencyMicros": $0.0 == 102 ? 200000 : 50000] as [String: Any] }
+            + [100, 101, 102].map { ["type": $0, "inputLatencyMicros": 0, "outputLatencyMicros": $0 == 102 ? 200000 : 50000] as [String: Any] }
         return info
     }
 
